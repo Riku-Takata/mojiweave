@@ -72,10 +72,38 @@ pub fn romaji_to_hiragana_live(input: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        // Keep uppercase ASCII letters as-is so typing "kyouhaIME" -> "きょうはIME"
+        // Handle uppercase-initial English words embedded before Japanese:
+        // e.g. "Macdemotaiou" -> "Mac" + "でもたいおう", "Rustde" -> "Rust" + "で", "IMEwo" -> "IME" + "を"
         if bytes[i].is_ascii_uppercase() {
-            out.push(bytes[i] as char);
-            i += 1;
+            // Look ahead up to 10 lowercase chars to see if there's a non-romaji English consonant
+            // (like 'c' in "Mac", 's'/'t' in "Rust", 'w'/'s' in "Windows").
+            let mut j = i + 1;
+            let mut last_eng_end = i;
+            let limit = (i + 11).min(bytes.len());
+            while j < limit && bytes[j].is_ascii_lowercase() {
+                let b = bytes[j];
+                let next = bytes.get(j + 1).copied();
+                let is_non_romaji = match b {
+                    b'c' => !matches!(next, Some(b'h' | b'y' | b'c')),
+                    b'l' | b'x' => !matches!(next, Some(b'a' | b'i' | b'u' | b'e' | b'o' | b'y' | b't')),
+                    b'q' | b'v' => !matches!(next, Some(b'a' | b'i' | b'u' | b'e' | b'o')),
+                    _ if is_consonant(b) && b != b'n' => {
+                        !matches!(next, Some(b'a' | b'i' | b'u' | b'e' | b'o' | b'y'))
+                            && next != Some(b)
+                            && !(b == b's' && next == Some(b'h'))
+                            && !(b == b't' && next == Some(b's'))
+                            && !(b == b't' && next == Some(b'h'))
+                            && !(b == b'd' && next == Some(b'h'))
+                    }
+                    _ => false,
+                };
+                if is_non_romaji {
+                    last_eng_end = j;
+                }
+                j += 1;
+            }
+            out.push_str(&input[i..=last_eng_end]);
+            i = last_eng_end + 1;
             continue;
         }
 
@@ -204,13 +232,16 @@ pub fn smart_live_preview(raw: &str) -> String {
     {
         return raw.to_string();
     }
-    // Purely uppercase-initial English word with no Japanese syllables (e.g. "Rust", "GitHub")
-    if raw.chars().all(|c| c.is_ascii_alphabetic())
+    // Purely uppercase-initial short English word (e.g. "Rust", "Mac", "GitHub", "Note")
+    if raw.len() <= 10
+        && raw.chars().all(|c| c.is_ascii_alphabetic())
         && raw.starts_with(|c: char| c.is_ascii_uppercase())
     {
         let live_lower = romaji_to_hiragana_live(&raw.to_ascii_lowercase());
         let trimmed = live_lower.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-        if trimmed.chars().any(|c| c.is_ascii_alphabetic()) || raw.len() <= 5 {
+        let kana_count = trimmed.chars().filter(|c| !c.is_ascii()).count();
+        if (trimmed.chars().any(|c| c.is_ascii_alphabetic()) && kana_count <= 3) || raw.len() <= 5
+        {
             return raw.to_string();
         }
     }
@@ -420,8 +451,11 @@ mod tests {
         assert_eq!(smart_live_preview("ime"), "IME");
         assert_eq!(smart_live_preview("vram"), "VRAM");
         assert_eq!(smart_live_preview("[tesuto]"), "「てすと」");
-        // Inline Shift uppercase does NOT wipe preceding hiragana!
+        // Inline Shift uppercase does NOT wipe preceding or following hiragana!
         assert_eq!(smart_live_preview("kyouhaIMEwotsukuru"), "きょうはIMEをつくる");
+        assert_eq!(smart_live_preview("Macdemotaiou"), "Macでもたいおう");
+        assert_eq!(smart_live_preview("RustdeIMEwotsukuru"), "RustでIMEをつくる");
+        assert_eq!(smart_live_preview("Windowsdeugoku"), "Windowsでうごく");
         // Single typo in a Japanese sentence does NOT revert the whole sentence to romaji!
         assert_eq!(smart_live_preview("kyouhaiitenkidesukt"), "きょうはいいてんきですkt");
     }
