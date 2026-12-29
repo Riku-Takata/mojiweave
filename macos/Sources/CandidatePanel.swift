@@ -61,30 +61,18 @@ final class CandidatePanel: NSPanel {
     }
 
     private static func panelOrigin(for panelSize: NSSize, near caretRect: NSRect) -> NSPoint {
-        let anchor: NSRect
-        if caretRect.origin == .zero && caretRect.size == .zero {
-            let mouse = NSEvent.mouseLocation
-            anchor = NSRect(x: mouse.x, y: mouse.y, width: 1, height: 18)
-        } else {
-            anchor = caretRect
-        }
-
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor.origin) })
+        let mouse = NSEvent.mouseLocation
+        let lookupPoint = CandidatePage.isValidCaretRect(caretRect) ? caretRect.origin : mouse
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(lookupPoint) })
             ?? NSScreen.main
             ?? NSScreen.screens.first
         let bounds = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-
-        let gap: CGFloat = 4
-        let margin: CGFloat = 6
-        var x = anchor.minX
-        var y = anchor.minY - panelSize.height - gap
-
-        if y < bounds.minY + margin {
-            y = anchor.maxY + gap
-        }
-        x = min(max(x, bounds.minX + margin), bounds.maxX - panelSize.width - margin)
-        y = min(max(y, bounds.minY + margin), bounds.maxY - panelSize.height - margin)
-        return NSPoint(x: floor(x), y: floor(y))
+        return CandidatePage.panelOrigin(
+            for: panelSize,
+            near: caretRect,
+            fallbackPoint: mouse,
+            in: bounds
+        )
     }
 }
 
