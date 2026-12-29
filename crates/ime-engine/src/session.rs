@@ -358,13 +358,39 @@ impl EngineCore {
         kana.ends_with("です") || kana.ends_with("ます") || kana.ends_with("した")
     }
 
-    /// Renders the 0ms live display text for `raw`, seamlessly stitching any ready
-    /// background `zenz` live-kanji prefix with the newly typed tail!
-    fn render_live_display(&self, session_id: u64, raw: &str, generation: u64) -> String {
+    fn is_complete_live_result(kana: &str, converted: &str) -> bool {
+        let length = kana.chars().count();
+        !converted.is_empty() && (length < 6 || converted.chars().count() * 3 >= length)
+    }
+
+    fn render_live_display(
+        &self,
+        session_id: u64,
+        raw: &str,
+        generation: u64,
+        context: &ContextSnapshot,
+    ) -> String {
         let preview = smart_live_preview(raw);
         // Never apply Japanese live kanji conversion to English/code input
         if preview == raw {
             return preview;
+        }
+        if self.live_convert_enabled {
+            let key = Self::cache_key(context, raw);
+            let prefetched = self
+                .conversion_cache
+                .try_lock()
+                .ok()
+                .and_then(|cache| cache.get(&key).map(|(segments, _)| segments.concat()));
+            if let Some(text) = prefetched {
+                let hira = romaji_to_hiragana(raw);
+                if Self::is_complete_live_result(&hira, &text)
+                    && self.snippets.lookup(raw, &hira).is_empty()
+                    && !self.snippets.private_values().contains_in(raw)
+                {
+                    return text;
+                }
+            }
         }
         if let Ok(cache) = self.live_cache.lock() {
             if let Some(entry) = cache.get(&session_id) {
@@ -391,7 +417,13 @@ impl EngineCore {
     /// Spawns a non-blocking background `zenz-v3.2-small` (~35-50ms) live kanji conversion
     /// ONLY at safe Japanese clause/particle boundaries so mid-word typing never triggers
     /// ahead-of-caret completion bugs like `データ分析き`.
-    fn maybe_spawn_live_convert(&self, session_id: u64, raw: &str, generation: u64) {
+    fn maybe_spawn_live_convert(
+        &self,
+        session_id: u64,
+        raw: &str,
+        generation: u64,
+        context: &ContextSnapshot,
+    ) {
         if !self.live_convert_enabled || raw.len() < 4 {
             return;
         }
@@ -424,13 +456,16 @@ impl EngineCore {
         let llm = self.llm.clone();
         let cache = self.live_cache.clone();
         let raw_owned = raw.to_string();
+        // handle_key_down has already filtered sensitive context fields.
+        let ctx = ContextSnapshot {
+            left_context: context.left_context.clone(),
+            ..ContextSnapshot::default()
+        };
         std::thread::spawn(move || {
-            let ctx = ContextSnapshot::default();
-            let kata_chars = kata.chars().count();
             if let Some((converted, _elapsed)) = llm.convert_zenz("live_zenz", &ctx, &kata) {
                 // Truncation guard: reject suspiciously short outputs (< 30% of kana length)
                 // so a truncated live conversion can never hide the tail of a long sentence.
-                if kata_chars >= 6 && converted.chars().count() * 3 < kata_chars {
+                if !Self::is_complete_live_result(&kata, &converted) {
                     return;
                 }
                 if let Ok(mut map) = cache.lock() {
@@ -982,7 +1017,7 @@ impl EngineCore {
 
         if vkey == VK_RETURN && !st.raw_buffer.is_empty() {
             let raw = std::mem::take(&mut st.raw_buffer);
-            let committed = self.render_live_display(session_id, &raw, st.live_gen);
+            let committed = self.render_live_display(session_id, &raw, st.live_gen, &context);
             st.live_gen = st.live_gen.wrapping_add(1);
             st.last_commit = Some((raw.clone(), committed.clone()));
             self.clear_live_cache(session_id);
@@ -1005,7 +1040,8 @@ impl EngineCore {
                 self.clear_live_cache(session_id);
                 return EngineResponse::Cancel;
             }
-            let display = self.render_live_display(session_id, &st.raw_buffer, st.live_gen);
+            let display =
+                self.render_live_display(session_id, &st.raw_buffer, st.live_gen, &context);
             return EngineResponse::UpdateComposition {
                 display_text: display,
                 candidates: vec![],
@@ -1017,8 +1053,9 @@ impl EngineCore {
 
         if let Some(c) = ch {
             st.raw_buffer.push(c);
-            let display = self.render_live_display(session_id, &st.raw_buffer, st.live_gen);
-            self.maybe_spawn_live_convert(session_id, &st.raw_buffer, st.live_gen);
+            let display =
+                self.render_live_display(session_id, &st.raw_buffer, st.live_gen, &context);
+            self.maybe_spawn_live_convert(session_id, &st.raw_buffer, st.live_gen, &context);
             self.schedule_speculative_prefetch(session_id, &st.raw_buffer, &context);
             return EngineResponse::UpdateComposition {
                 display_text: display,
@@ -1361,18 +1398,22 @@ mod tests {
     const PRIVATE: &str = "test-only@example.invalid";
 
     fn offline_core() -> (TempDir, EngineCore, tiny_http::Server) {
+        mock_core(false)
+    }
+
+    fn mock_core(live: bool) -> (TempDir, EngineCore, tiny_http::Server) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let config = LlmConfig {
             endpoint_url: format!("http://{}/api/chat", server.server_addr()),
             model: "test".into(),
-            zenz_url: None,
+            zenz_url: live.then(|| format!("http://{}/zenz", server.server_addr())),
             api_key: None,
             timeout_ms: 2000,
         };
         let snippets = serde_json::json!({"snippets": {"めーる": [PRIVATE], "egao": ["😀"]}});
         let (dir, mut core) = isolated_core(config, &snippets.to_string());
         // Disable background network activity. Only explicit conversions contact the mock.
-        core.live_convert_enabled = false;
+        core.live_convert_enabled = live;
         assert!(core.llm.try_claim_preload());
         (dir, core, server)
     }
@@ -1402,6 +1443,76 @@ mod tests {
             alt: false,
             context: ContextSnapshot::default(),
         })
+    }
+
+    #[test]
+    fn live_zenz_receives_only_filtered_left_context() {
+        let (_dir, core, server) = mock_core(true);
+        for (sid, left, expected) in [(1, "昨日", "昨日"), (2, PRIVATE, "")] {
+            send_str(&core, sid, "kyouh");
+            core.handle(EngineRequest::KeyDown {
+                session_id: sid,
+                vkey: 65,
+                ch: Some('a'),
+                shift: false,
+                ctrl: false,
+                alt: false,
+                context: ContextSnapshot {
+                    left_context: left.into(),
+                    ..ContextSnapshot::default()
+                },
+            });
+            let mut req = server
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(req.url(), "/zenz");
+            let body: serde_json::Value = serde_json::from_reader(req.as_reader()).unwrap();
+            req.respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"text":"今日は"}]}"#,
+            ))
+            .unwrap();
+            let prompt = body["prompt"].as_str().unwrap();
+            assert!(!prompt.contains(PRIVATE));
+            assert_eq!(
+                prompt
+                    .split('\u{EE00}')
+                    .next()
+                    .unwrap()
+                    .trim_start_matches('\u{EE02}'),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn live_display_prefers_matching_prefetch_and_preserves_guards() {
+        let (_dir, mut core, _server) = offline_core();
+        core.live_convert_enabled = true;
+        let ctx = ContextSnapshot::default();
+        let raw = "kyouhaiitenkidesu";
+        core.live_cache.lock().unwrap().insert(
+            1,
+            LiveCacheEntry {
+                raw_prefix: raw.into(),
+                converted_prefix: "今日はいい天気です".into(),
+                generation: 1,
+            },
+        );
+        let insert = |input: &str, segments: Vec<String>| {
+            core.conversion_cache
+                .lock()
+                .unwrap()
+                .insert(EngineCore::cache_key(&ctx, input), (segments, vec![]));
+        };
+        let render = |input: &str| core.render_live_display(1, input, 1, &ctx);
+        insert(raw, vec!["今日は".into(), "良い天気です".into()]);
+        assert_eq!(render(raw), "今日は良い天気です");
+        assert_eq!(render("kyouha"), "きょうは");
+        insert(raw, vec!["今".into()]);
+        assert_eq!(render(raw), "今日はいい天気です");
+        insert("docker", vec!["変換".into()]);
+        assert_eq!(render("docker"), "docker");
     }
 
     #[test]
