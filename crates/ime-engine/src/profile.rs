@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::romaji::romaji_to_hiragana;
 use crate::snippets::PrivateValues;
 
 const MAX_PROMPT_ENTRIES: usize = 40;
@@ -57,8 +58,8 @@ struct SessionTracker {
     /// we remember it briefly so if they immediately re-type & commit parts (`溜め` + `アパカ`),
     /// we automatically learn `tameapaka -> 溜めアパカ` with zero user effort!
     last_cancelled_raw: Option<(String, Instant)>,
-    /// Tracks consecutive short commits right after a cancellation to merge split-typed words.
-    recent_commits_after_cancel: Vec<(String, Instant)>,
+    /// Tracks (reading, text) pairs whose combined reading must match the cancelled input.
+    recent_commits_after_cancel: Vec<(String, String)>,
 }
 
 /// Zero-effort, automatic user profiler persisted to `user_profile.json`.
@@ -155,19 +156,30 @@ impl UserProfiler {
                     tr.last_cancelled_raw = None;
                     tr.recent_commits_after_cancel.clear();
                 } else if now.duration_since(cancelled_at) <= SPLIT_COMMIT_WINDOW {
-                    tr.recent_commits_after_cancel.push((text.to_string(), now));
-                    if tr.recent_commits_after_cancel.len() >= 2 {
-                        let combined: String = tr
-                            .recent_commits_after_cancel
-                            .iter()
-                            .map(|(t, _)| t.as_str())
-                            .collect();
-                        if combined.chars().count() <= 24 {
-                            merged_correction = Some((cancelled_raw, combined));
-                            // Reset tracker once the split correction has been captured
-                            tr.last_cancelled_raw = None;
-                            tr.recent_commits_after_cancel.clear();
+                    tr.recent_commits_after_cancel
+                        .push((romaji_to_hiragana(&raw), text.to_string()));
+                    let combined_reading: String = tr
+                        .recent_commits_after_cancel
+                        .iter()
+                        .map(|(reading, _)| reading.as_str())
+                        .collect();
+                    let combined_text: String = tr
+                        .recent_commits_after_cancel
+                        .iter()
+                        .map(|(_, text)| text.as_str())
+                        .collect();
+                    let cancelled_reading = romaji_to_hiragana(&cancelled_raw);
+                    if !cancelled_reading.starts_with(&combined_reading)
+                        || combined_text.chars().count() > 24
+                    {
+                        // Unrelated input ends this correction attempt permanently.
+                        *tr = SessionTracker::default();
+                    } else if combined_reading == cancelled_reading {
+                        if tr.recent_commits_after_cancel.len() >= 2 {
+                            merged_correction = Some((cancelled_raw, combined_text));
                         }
+                        // Stop even if the full reading was committed in one alternate spelling.
+                        *tr = SessionTracker::default();
                     }
                 } else {
                     tr.last_cancelled_raw = None;
@@ -403,6 +415,156 @@ pub fn default_device_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_profiler() -> (tempfile::TempDir, UserProfiler) {
+        let dir = tempfile::tempdir().unwrap();
+        let profiler = UserProfiler::load_from_with_device(
+            dir.path().join("profile.json"),
+            "test-device".to_string(),
+        );
+        (dir, profiler)
+    }
+
+    #[test]
+    fn unrelated_commits_do_not_learn_a_cancelled_reading() {
+        let (_dir, profiler) = test_profiler();
+        let private = PrivateValues::default();
+        profiler.record_cancel(1, "tanaka");
+        profiler.record_commit(1, "kyou", "今日");
+        profiler.record_commit(1, "hare", "晴れ");
+
+        assert!(profiler.lookup_exact("tanaka", &private).is_empty());
+        assert!(!profiler.format_for_prompt(&private).contains("tanaka ->"));
+        assert!(profiler
+            .export_local_for_sync(&private, 0)
+            .iter()
+            .all(|entry| entry.raw != "tanaka"));
+        assert_eq!(profiler.lookup_exact("kyou", &private), vec!["今日"]);
+        assert_eq!(profiler.lookup_exact("hare", &private), vec!["晴れ"]);
+
+        let reloaded = UserProfiler::load_from(profiler.path.clone());
+        assert!(reloaded.lookup_exact("tanaka", &private).is_empty());
+    }
+
+    #[test]
+    fn split_correction_waits_for_the_complete_reading() {
+        let (_dir, profiler) = test_profiler();
+        let private = PrivateValues::default();
+        profiler.record_cancel(1, "tameapaka");
+        profiler.record_commit(1, "ta", "溜");
+        profiler.record_commit(1, "me", "め");
+        assert!(profiler.lookup_exact("tameapaka", &private).is_empty());
+
+        profiler.record_commit(1, "apaka", "アパカ");
+        assert_eq!(
+            profiler.lookup_exact("tameapaka", &private),
+            vec!["溜めアパカ"]
+        );
+        let entries = profiler.export_local_for_sync(&private, 0);
+        let correction = entries.iter().find(|e| e.raw == "tameapaka").unwrap();
+        assert_eq!(correction.count, 2);
+
+        profiler.record_commit(1, "kyou", "今日");
+        assert_eq!(
+            profiler.lookup_exact("tameapaka", &private),
+            vec!["溜めアパカ"]
+        );
+    }
+
+    #[test]
+    fn split_correction_accepts_equivalent_romaji_spellings() {
+        for (cancelled, first_raw, first_text, last_raw, last_text, expected) in [
+            (" SHICHOU ", " SI ", "市", "TYOU", "長", "市長"),
+            // Each committed reading is converted separately: shin + ai = しんあい.
+            ("shinnai", "shin", "信", "ai", "愛", "信愛"),
+        ] {
+            let (_dir, profiler) = test_profiler();
+            profiler.record_cancel(1, cancelled);
+            profiler.record_commit(1, first_raw, first_text);
+            profiler.record_commit(1, last_raw, last_text);
+            assert_eq!(
+                profiler.lookup_exact(cancelled, &PrivateValues::default()),
+                vec![expected]
+            );
+        }
+    }
+
+    #[test]
+    fn full_reading_in_an_alternate_spelling_stops_split_tracking() {
+        let (_dir, profiler) = test_profiler();
+        let private = PrivateValues::default();
+        profiler.record_cancel(1, "shichou");
+        profiler.record_commit(1, "sityou", "市長");
+        profiler.record_commit(1, "si", "市");
+        profiler.record_commit(1, "tyou", "長");
+        assert!(profiler.lookup_exact("shichou", &private).is_empty());
+        assert_eq!(profiler.lookup_exact("sityou", &private), vec!["市長"]);
+    }
+
+    #[test]
+    fn mismatched_or_oversized_split_corrections_stop_tracking() {
+        let cases = [
+            vec![("kyou", "今日"), ("tame", "溜め"), ("apaka", "アパカ")],
+            vec![("tame", "溜め"), ("ashita", "明日"), ("apaka", "アパカ")],
+            vec![("tame", "溜め"), ("apakaato", "アパカ後")],
+            vec![
+                ("tame", "あいうえおかきくけこさしすせそたちつてとなにぬねの"),
+                ("apaka", "アパカ"),
+            ],
+        ];
+        for commits in cases {
+            let (_dir, profiler) = test_profiler();
+            profiler.record_cancel(1, "tameapaka");
+            for (raw, text) in commits {
+                profiler.record_commit(1, raw, text);
+            }
+            // A later valid split must not reuse the cancelled conversion.
+            profiler.record_commit(1, "tame", "溜め");
+            profiler.record_commit(1, "apaka", "アパカ");
+            assert!(profiler
+                .lookup_exact("tameapaka", &PrivateValues::default())
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn expired_split_correction_is_not_learned() {
+        let (_dir, profiler) = test_profiler();
+        profiler.record_cancel(1, "tameapaka");
+        profiler.record_commit(1, "tame", "溜め");
+        {
+            let mut trackers = profiler.trackers.lock().unwrap();
+            let (_, cancelled_at) = trackers
+                .get_mut(&1)
+                .unwrap()
+                .last_cancelled_raw
+                .as_mut()
+                .unwrap();
+            *cancelled_at = Instant::now() - SPLIT_COMMIT_WINDOW - Duration::from_secs(1);
+        }
+        profiler.record_commit(1, "apaka", "アパカ");
+        assert!(profiler
+            .lookup_exact("tameapaka", &PrivateValues::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn split_corrections_are_session_local_and_stop_after_direct_commit() {
+        let (_dir, profiler) = test_profiler();
+        let private = PrivateValues::default();
+        profiler.record_cancel(1, "tameapaka");
+        profiler.record_commit(1, "tame", "溜め");
+        profiler.record_commit(2, "apaka", "アパカ");
+        assert!(profiler.lookup_exact("tameapaka", &private).is_empty());
+
+        profiler.record_commit(1, "tameapaka", "溜めアパカ");
+        profiler.record_commit(1, "tame", "ため");
+        profiler.record_commit(1, "apaka", "あぱか");
+        assert_eq!(
+            profiler.lookup_exact("tameapaka", &private),
+            vec!["溜めアパカ"]
+        );
+    }
 
     #[test]
     fn auto_learns_split_correction_after_cancel() {
