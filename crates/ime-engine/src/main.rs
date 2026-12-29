@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use protocol::PIPE_NAME;
+#[cfg(windows)]
+use protocol::PIPE_NAME as IPC_ENDPOINT;
+#[cfg(unix)]
+use protocol::UNIX_SOCKET_PATH as IPC_ENDPOINT;
 
 mod candidate_ui;
 mod emoji;
@@ -77,8 +80,8 @@ fn main() {
     let snippets = Arc::new(PersonalSnippets::load_default());
     let training_log = Arc::new(TrainingLogger::load_default());
 
-    println!("=== AI-IME Engine (Phase 8: SQLite Structured Storage + DPO Preferences) ===");
-    println!("  Named Pipe   : {PIPE_NAME}");
+    println!("=== AI-IME Engine (Cross-Platform: Windows TSF / macOS InputMethodKit) ===");
+    println!("  IPC Endpoint : {IPC_ENDPOINT}");
     println!("  LLM Endpoint : {}", cfg.endpoint_url);
     println!("  LLM Model    : {}", cfg.model);
     println!(
@@ -102,10 +105,10 @@ fn main() {
         ui,
     ));
 
-    println!("Waiting for TSF DLL connections...");
+    println!("Waiting for IME frontend connections...");
 
-    if let Err(err) = pipe_server::run_pipe_server(core) {
-        eprintln!("Fatal Named Pipe server error: {err}");
+    if let Err(err) = pipe_server::run_ipc_server(core) {
+        eprintln!("Fatal IPC server error: {err}");
         std::process::exit(1);
     }
 }

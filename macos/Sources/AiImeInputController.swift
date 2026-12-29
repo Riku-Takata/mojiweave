@@ -1,0 +1,204 @@
+import Cocoa
+import InputMethodKit
+
+@objc(AiImeInputController)
+final class AiImeInputController: IMKInputController {
+    private static var nextSessionSeq: UInt64 = 1
+    private let sessionId: UInt64
+    private let ipc = UnixSocketClient()
+
+    private var composing = false
+    private var currentCandidates: [String] = []
+    private var currentSelectedIndex: Int = 0
+
+    override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
+        let pid = UInt64(ProcessInfo.processInfo.processIdentifier)
+        let seq = AiImeInputController.nextSessionSeq
+        AiImeInputController.nextSessionSeq += 1
+        self.sessionId = (pid << 32) | (seq & 0xFFFF_FFFF)
+        super.init(server: server, delegate: delegate, client: inputClient)
+    }
+
+    override func deactivateServer(_ sender: Any!) {
+        _ = ipc.send(["Reset": ["session_id": sessionId]])
+        composing = false
+        currentCandidates = []
+        AiImeAppState.sharedCandidates?.hide()
+        super.deactivateServer(sender)
+    }
+
+    override func candidates(_ sender: Any!) -> [Any]! {
+        return currentCandidates
+    }
+
+    override func candidateSelected(_ candidateString: NSAttributedString!) {
+        guard let text = candidateString?.string, let client = self.client() else { return }
+        client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+        _ = ipc.send(["Reset": ["session_id": sessionId]])
+        composing = false
+        currentCandidates = []
+        AiImeAppState.sharedCandidates?.hide()
+    }
+
+    override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        guard let event = event, event.type == .keyDown, let textClient = sender as? IMKTextInput else {
+            return false
+        }
+
+        let flags = event.modifierFlags
+        let cmd = flags.contains(.command)
+        let alt = flags.contains(.option)
+        let ctrl = flags.contains(.control)
+        let shift = flags.contains(.shift)
+
+        // Never intercept Command or Option shortcuts
+        if cmd || alt {
+            return false
+        }
+
+        // Ctrl+Backspace (keyCode 51) -> Undo last commit
+        if ctrl && !shift && event.keyCode == 51 && !composing {
+            if let resp = ipc.send(["UndoLastCommit": ["session_id": sessionId]]),
+               let undo = resp["UndoCommit"] as? [String: Any],
+               let restore = undo["restore_display"] as? String {
+                composing = true
+                textClient.setMarkedText(
+                    restore,
+                    selectionRange: NSRange(location: (restore as NSString).length, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+                )
+                return true
+            }
+            return false
+        }
+
+        if ctrl {
+            return false
+        }
+
+        let (vk, ch) = mapMacKey(event: event, shift: shift)
+        guard vk != 0 else { return false }
+
+        // Pass through non-printable control keys when not composing (except Shift+Space full-width space)
+        if !composing && ch == nil && !(shift && vk == 0x20) {
+            return false
+        }
+
+        let appName = NSWorkspace.shared.frontmostApplication?.localizedName
+        var leftContext = ""
+        if vk == 0x20 {
+            let sel = textClient.selectedRange()
+            if sel.location != NSNotFound && sel.location > 0 {
+                let len = min(sel.location, 60)
+                let range = NSRange(location: sel.location - len, length: len)
+                if let attr = textClient.attributedSubstring(from: range) {
+                    leftContext = attr.string
+                }
+            }
+        }
+
+        let req: [String: Any] = [
+            "KeyDown": [
+                "session_id": sessionId,
+                "vkey": vk,
+                "ch": ch as Any,
+                "shift": shift,
+                "ctrl": ctrl,
+                "alt": alt,
+                "context": [
+                    "left_context": leftContext,
+                    "app_name": appName as Any,
+                    "window_title": NSNull(),
+                    "caret_rect": NSNull()
+                ]
+            ]
+        ]
+
+        guard let resp = ipc.send(req) else {
+            return false
+        }
+
+        if let update = resp["UpdateComposition"] as? [String: Any],
+           let displayText = update["display_text"] as? String {
+            composing = true
+            textClient.setMarkedText(
+                displayText,
+                selectionRange: NSRange(location: (displayText as NSString).length, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+            )
+            if let rawCands = update["candidates"] as? [[String: Any]] {
+                currentCandidates = rawCands.compactMap { $0["text"] as? String }
+                currentSelectedIndex = (update["selected_index"] as? Int) ?? 0
+                if !currentCandidates.isEmpty {
+                    AiImeAppState.sharedCandidates?.update()
+                    AiImeAppState.sharedCandidates?.show()
+                } else {
+                    AiImeAppState.sharedCandidates?.hide()
+                }
+            }
+            return true
+        }
+
+        if let commit = resp["Commit"] as? [String: Any],
+           let text = commit["text"] as? String {
+            composing = false
+            currentCandidates = []
+            AiImeAppState.sharedCandidates?.hide()
+            textClient.insertText(text, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+            return true
+        }
+
+        if let cas = resp["CommitAndStart"] as? [String: Any],
+           let commitText = cas["commit_text"] as? String,
+           let nextDisplay = cas["next_display_text"] as? String {
+            composing = true
+            currentCandidates = []
+            AiImeAppState.sharedCandidates?.hide()
+            textClient.insertText(commitText, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+            textClient.setMarkedText(
+                nextDisplay,
+                selectionRange: NSRange(location: (nextDisplay as NSString).length, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+            )
+            return true
+        }
+
+        if resp["Cancel"] != nil {
+            composing = false
+            currentCandidates = []
+            AiImeAppState.sharedCandidates?.hide()
+            textClient.setMarkedText(
+                "",
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+            )
+            return true
+        }
+
+        return false
+    }
+
+    /// Maps macOS keyCode / characters into the shared Win32 VK protocol expected by `ime-engine`.
+    private func mapMacKey(event: NSEvent, shift: Bool) -> (Int, String?) {
+        switch event.keyCode {
+        case 36, 76: return (0x0D, nil) // Return / Enter
+        case 48: return (0x09, nil)     // Tab
+        case 49: return (0x20, nil)     // Space
+        case 51: return (0x08, nil)     // Backspace
+        case 53: return (0x1B, nil)     // Escape
+        case 123: return (0x25, nil)    // Left Arrow
+        case 124: return (0x27, nil)    // Right Arrow
+        case 125: return (0x28, nil)    // Down Arrow
+        case 126: return (0x26, nil)    // Up Arrow
+        default: break
+        }
+
+        if let chars = event.characters, chars.count == 1, let scalar = chars.unicodeScalars.first {
+            if scalar.value >= 0x21 && scalar.value <= 0x7E {
+                let vk = Int(Character(scalar).uppercased().unicodeScalars.first?.value ?? scalar.value)
+                return (vk, chars)
+            }
+        }
+        return (0, nil)
+    }
+}

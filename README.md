@@ -1,4 +1,4 @@
-# AI-IME — ローカル完結・自分専用に育つ Windows ネイティブ AI-IME (Rust / TSF)
+# AI-IME — ローカル完結・自分専用に育つ Windows / macOS ネイティブ AI-IME (Rust + TSF / InputMethodKit)
 
 **CapsLock などのモード切り替えを廃止**し、ローマ字入力のままローカル LLM（Ollama / `llama-server`）で日本語・英語・カタカナ・顔文字・絵文字をシームレスに変換する Windows ネイティブ TSF IME です。
 
@@ -55,21 +55,15 @@
 ## アーキテクチャ
 
 ```text
-[ ターゲットアプリ (メモ帳 / Chrome / VSCode / PowerToys / Windows検索 等) ]
-   └─ ai_ime_tip.dll (TSF COM DLL / Rust)
-         │  ・AppContainer対応 / リモートデスクトップ自動パススルー
-         │  ・JISキーボード ToUnicode フル対応 / 選択文節の太い下線
-         │  ・Named Pipe (\\.\pipe\ai-ime-engine)
-         ▼
-[ ime-engine.exe (ローカル常駐プロセス / Rust) ]
-   ・0ms リアルタイムかな/英字プレビュー & かな1文字単位 Backspace
-   ・先読み変換 (Speculative Prefetch) & ローカル LRU キャッシュ
-   ・Win32 NOACTIVATE 候補ポップアップUI（ページ送り・クリック選択）
-   ・SQLite 構造化ストレージ (commits / DPO preferences / vocabulary)
-   ・ローカル専用プライベートスニペット (personal_snippets.json / 非送信)
-         │  HTTP (Ollama / llama-server / OpenAI互換API)
-         ▼
-[ ローカルLLMサーバー (同一PC または LAN / Tailscale 経由のサブ機) ]
+[ Windows ] ai_ime_tip.dll (TSF COM DLL / Rust) ── Named Pipe ───────┐
+[  macOS  ] AiIme.app (InputMethodKit / Swift)  ── Unix Socket ──────┼─▶ [ ime-engine (Rust) ]
+                                                                     │     ・0ms かな/英字プレビュー
+                                                                     │     ・ライブ変換 & 先読みキャッシュ
+                                                                     │     ・SQLite (commits / DPO)
+                                                                     │     ・プライベートスニペット
+                                                                     ▼
+                                                          [ ローカルLLMサーバー ]
+                                                          (Ollama / llama-server)
 ```
 
 ---
@@ -120,6 +114,25 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-startup.ps1
 
 ### 5. プライベートスニペット（任意・完全ローカル）
 エンジン初回起動時に生成される `personal_snippets.json`（`.gitignore` 対象）にメールアドレスや所属などを書くと、LLM へ一切送信せず 0ms でローカル変換できます（保存するだけで自動リロード）。
+
+---
+
+## macOS セットアップ（InputMethodKit）
+
+### 前提条件
+- macOS 13+ / Xcode Command Line Tools（`swiftc`）
+- Rust ツールチェーン（`rustup` / `cargo`）
+
+### ビルド・インストール（1コマンド）
+```bash
+# 1. 設定ファイルを作成（サブ機やローカルOllamaのURLを記入）
+cp ai-ime.example.json ai-ime.local.json
+
+# 2. Rustエンジン + Swift InputMethodKit (.app) のビルド & LaunchAgent 自動起動登録
+chmod +x ./macos/build-and-install.sh
+./macos/build-and-install.sh
+```
+インストール後、一度 macOS を**ログアウト → 再ログイン**し、「システム設定 → キーボード → テキスト入力 → 入力ソース → 編集 → `+` → 日本語 → **AI-IME (Modeless)**」を追加すれば有効になります。
 
 ---
 

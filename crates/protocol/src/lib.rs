@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-/// Named Pipe path used between `ime-tip` (TSF DLL) and `ime-engine` (local daemon).
+/// Named Pipe path used on Windows between `ime-tip` (TSF DLL) and `ime-engine` (local daemon).
 pub const PIPE_NAME: &str = r"\\.\pipe\ai-ime-engine";
+
+/// Unix Domain Socket path used on macOS between `AiIme.app` (InputMethodKit) and `ime-engine`.
+pub const UNIX_SOCKET_PATH: &str = "/tmp/ai-ime-engine.sock";
 
 /// Screen coordinates of the active composition/caret for positioning the candidate popup.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

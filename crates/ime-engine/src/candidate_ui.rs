@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod win_ui {
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -458,4 +460,34 @@ unsafe extern "system" fn wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+} // mod win_ui
+
+#[cfg(windows)]
+pub use win_ui::{CandidateUiHandle, MAX_VISIBLE_ROWS};
+
+#[cfg(not(windows))]
+pub const MAX_VISIBLE_ROWS: usize = 7;
+
+/// On macOS/Unix, candidate UI is rendered natively by `IMKCandidates` in the Swift frontend.
+#[cfg(not(windows))]
+#[derive(Clone)]
+pub struct CandidateUiHandle;
+
+#[cfg(not(windows))]
+impl CandidateUiHandle {
+    pub fn spawn() -> Self {
+        Self
+    }
+
+    pub fn show(
+        &self,
+        _candidates: Vec<protocol::Candidate>,
+        _selected_index: usize,
+        _caret_rect: Option<protocol::CaretRect>,
+        _header: Option<String>,
+    ) {
+    }
+
+    pub fn hide(&self) {}
 }
