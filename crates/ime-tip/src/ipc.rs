@@ -3,11 +3,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::FromRawHandle;
 
 use protocol::{EngineRequest, EngineResponse, PIPE_NAME};
-use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+use windows::core::{HRESULT, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING,
 };
+
+use windows::Win32::System::Pipes::WaitNamedPipeW;
 
 pub struct PipeClient {
     reader: Option<BufReader<File>>,
@@ -33,7 +35,7 @@ impl PipeClient {
             return true;
         }
         let pipe_name = HSTRING::from(PIPE_NAME);
-        let handle = unsafe {
+        let open = || unsafe {
             CreateFileW(
                 PCWSTR(pipe_name.as_ptr()),
                 GENERIC_READ.0 | GENERIC_WRITE.0,
@@ -45,6 +47,15 @@ impl PipeClient {
             )
         };
 
+        let handle = match open() {
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_PIPE_BUSY.0) => {
+                if !unsafe { WaitNamedPipeW(PCWSTR(pipe_name.as_ptr()), 20) }.as_bool() {
+                    return false;
+                }
+                open()
+            }
+            result => result,
+        };
         let Ok(handle) = handle else {
             return false;
         };
