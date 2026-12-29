@@ -1,4 +1,4 @@
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 mod win_ui {
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -463,18 +463,18 @@ unsafe extern "system" fn wnd_proc(
 }
 } // mod win_ui
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 pub use win_ui::{CandidateUiHandle, MAX_VISIBLE_ROWS};
 
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 pub const MAX_VISIBLE_ROWS: usize = 7;
 
 /// On macOS/Unix, candidate UI is rendered natively by `IMKCandidates` in the Swift frontend.
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 #[derive(Clone)]
 pub struct CandidateUiHandle;
 
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 impl CandidateUiHandle {
     pub fn spawn() -> Self {
         Self

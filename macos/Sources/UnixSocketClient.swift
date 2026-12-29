@@ -25,6 +25,14 @@ final class UnixSocketClient {
         let sock = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard sock >= 0 else { return false }
 
+        // A restarted engine can leave a stale descriptor. Let send() report EPIPE.
+        var enabled: Int32 = 1
+        guard setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &enabled,
+                         socklen_t(MemoryLayout.size(ofValue: enabled))) == 0 else {
+            Darwin.close(sock)
+            return false
+        }
+
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = socketPath.utf8CString
@@ -80,7 +88,14 @@ final class UnixSocketClient {
             responseData.append(byte)
         }
 
-        return (try? JSONSerialization.jsonObject(with: responseData)) as? [String: Any]
+        // Serde encodes unit variants as strings and variants carrying data as objects.
+        guard let response = try? JSONSerialization.jsonObject(
+            with: responseData, options: .fragmentsAllowed
+        ) else { return nil }
+        if let name = response as? String, name == "Cancel" || name == "PassThrough" {
+            return [name: NSNull()]
+        }
+        return response as? [String: Any]
     }
 
     /// Sends a JSON request object and returns the parsed JSON response.
@@ -94,7 +109,7 @@ final class UnixSocketClient {
         if let resp = sendOnce(data) {
             return resp
         }
-        if hadExisting {
+        if hadExisting && fd < 0 {
             return sendOnce(data)
         }
         return nil

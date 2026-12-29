@@ -7,7 +7,7 @@ edition.workspace = true
 name = "ai_ime_tip"
 crate-type = ["cdylib"]
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 protocol = { path = "../protocol" }
 serde_json.workspace = true
 windows.workspace = true

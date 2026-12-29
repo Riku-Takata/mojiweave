@@ -38,6 +38,10 @@ impl TrainingLogger {
         let path = std::env::var("AI_IME_TRAINING_LOG_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|_| app_root_dir().join("data").join("training_log.jsonl"));
+        Self::new(path)
+    }
+
+    pub fn new(path: PathBuf) -> Self {
         Self {
             path,
             lock: Mutex::new(()),

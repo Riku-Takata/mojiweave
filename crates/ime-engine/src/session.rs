@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use protocol::{Candidate, CandidateKind, CaretRect, ContextSnapshot, EngineRequest, EngineResponse};
+use protocol::{
+    Candidate, CandidateKind, CaretRect, ContextSnapshot, EngineRequest, EngineResponse,
+};
 
 use crate::candidate_ui::{CandidateUiHandle, MAX_VISIBLE_ROWS};
 use crate::emoji::lookup_emoji_and_kaomoji;
@@ -210,23 +212,29 @@ impl EngineCore {
         commit_method: &str,
         initial_ai_proposal: Option<&str>,
     ) {
+        let private = self.snippets.private_values();
+        // A rejected first choice also goes to DPO, even if the final choice is public.
+        if private.contains_in(raw)
+            || private.contains_in(committed)
+            || initial_ai_proposal.is_some_and(|text| private.contains_in(text))
+        {
+            return;
+        }
         self.profiler.record_commit(session_id, raw, committed);
-        if !self.snippets.is_private_value(committed) {
-            let kana = romaji_to_hiragana(raw);
-            self.training_log.log_commit(context, raw, &kana, committed);
-            self.storage
-                .record_commit(session_id, context, raw, &kana, committed, commit_method);
-            if let Some(rejected) = initial_ai_proposal {
-                if rejected != committed {
-                    self.storage.record_preference(
-                        context,
-                        raw,
-                        &kana,
-                        committed,
-                        rejected,
-                        "alt_candidate",
-                    );
-                }
+        let kana = romaji_to_hiragana(raw);
+        self.training_log.log_commit(context, raw, &kana, committed);
+        self.storage
+            .record_commit(session_id, context, raw, &kana, committed, commit_method);
+        if let Some(rejected) = initial_ai_proposal {
+            if rejected != committed {
+                self.storage.record_preference(
+                    context,
+                    raw,
+                    &kana,
+                    committed,
+                    rejected,
+                    "alt_candidate",
+                );
             }
         }
     }
@@ -258,9 +266,10 @@ impl EngineCore {
         let gens_arc = self.prefetch_gen.clone();
         let llm = self.llm.clone();
         let profiler = self.profiler.clone();
+        let snippets = self.snippets.clone();
         let cache_arc = self.conversion_cache.clone();
         let raw_owned = raw.to_string();
-        let ctx_owned = context.clone();
+        let mut ctx_owned = context.clone();
 
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(180));
@@ -273,7 +282,12 @@ impl EngineCore {
                 return;
             }
             let hira = romaji_to_hiragana(&raw_owned);
-            let profile_snippet = profiler.format_for_prompt();
+            let private = snippets.private_values();
+            if private.contains_in(&raw_owned) || !snippets.lookup(&raw_owned, &hira).is_empty() {
+                return;
+            }
+            private.clear_sensitive_fields(&mut ctx_owned);
+            let profile_snippet = profiler.format_for_prompt(&private);
             if let Ok((res, elapsed)) =
                 llm.convert_segmented(&ctx_owned, &raw_owned, &hira, &profile_snippet)
             {
@@ -307,7 +321,10 @@ impl EngineCore {
         let Some(last) = kana.chars().last() else {
             return false;
         };
-        if matches!(last, '。' | '、' | 'は' | 'が' | 'を' | 'に' | 'で' | 'の' | 'と' | 'も' | 'へ') {
+        if matches!(
+            last,
+            '。' | '、' | 'は' | 'が' | 'を' | 'に' | 'で' | 'の' | 'と' | 'も' | 'へ'
+        ) {
             return true;
         }
         kana.ends_with("です") || kana.ends_with("ます") || kana.ends_with("した")
@@ -356,7 +373,10 @@ impl EngineCore {
             return;
         }
         let hira = romaji_to_hiragana(raw);
-        if !Self::is_safe_live_boundary(&hira) {
+        if !Self::is_safe_live_boundary(&hira)
+            || !self.snippets.lookup(raw, &hira).is_empty()
+            || self.snippets.private_values().contains_in(raw)
+        {
             return;
         }
         let kata = hiragana_to_katakana(&hira);
@@ -473,10 +493,19 @@ impl EngineCore {
         shift: bool,
         ctrl: bool,
         alt: bool,
-        context: ContextSnapshot,
+        mut context: ContextSnapshot,
     ) -> EngineResponse {
         if ctrl || alt {
             return EngineResponse::PassThrough;
+        }
+
+        if !context.left_context.is_empty()
+            || context.window_title.is_some()
+            || context.app_name.is_some()
+        {
+            self.snippets
+                .private_values()
+                .clear_sensitive_fields(&mut context);
         }
 
         // Predictive background VRAM preload on first keystroke after idle (>4 min)
@@ -545,8 +574,12 @@ impl EngineCore {
                 let (candidates, selected_index) = st.active_candidates();
                 let header = st.clause_header();
                 let active_clause_utf16 = st.active_clause_utf16();
-                self.ui
-                    .show(candidates.clone(), selected_index, st.caret_rect, header.clone());
+                self.ui.show(
+                    candidates.clone(),
+                    selected_index,
+                    st.caret_rect,
+                    header.clone(),
+                );
                 return EngineResponse::UpdateComposition {
                     display_text,
                     candidates,
@@ -561,7 +594,9 @@ impl EngineCore {
                 target,
                 after,
             } => {
-                let profile_snippet = self.profiler.format_for_prompt();
+                let profile_snippet = self
+                    .profiler
+                    .format_for_prompt(&self.snippets.private_values());
                 let alts = match self.llm.convert_clause_alternatives(
                     &before,
                     &target,
@@ -590,15 +625,20 @@ impl EngineCore {
                     }
                     clause.fetched_alts = true;
                     if clause.candidates.len() > 1 {
-                        clause.selected_index = (clause.selected_index + 1) % clause.candidates.len();
+                        clause.selected_index =
+                            (clause.selected_index + 1) % clause.candidates.len();
                     }
                 }
                 let display_text = st.full_display_text();
                 let (candidates, selected_index) = st.active_candidates();
                 let header = st.clause_header();
                 let active_clause_utf16 = st.active_clause_utf16();
-                self.ui
-                    .show(candidates.clone(), selected_index, st.caret_rect, header.clone());
+                self.ui.show(
+                    candidates.clone(),
+                    selected_index,
+                    st.caret_rect,
+                    header.clone(),
+                );
                 return EngineResponse::UpdateComposition {
                     display_text,
                     candidates,
@@ -684,8 +724,12 @@ impl EngineCore {
                     let (candidates, selected_index) = st.active_candidates();
                     let header = st.clause_header();
                     let active_clause_utf16 = st.active_clause_utf16();
-                    self.ui
-                        .show(candidates.clone(), selected_index, st.caret_rect, header.clone());
+                    self.ui.show(
+                        candidates.clone(),
+                        selected_index,
+                        st.caret_rect,
+                        header.clone(),
+                    );
                     return EngineResponse::UpdateComposition {
                         display_text,
                         candidates,
@@ -702,8 +746,12 @@ impl EngineCore {
                     let (candidates, selected_index) = st.active_candidates();
                     let header = st.clause_header();
                     let active_clause_utf16 = st.active_clause_utf16();
-                    self.ui
-                        .show(candidates.clone(), selected_index, st.caret_rect, header.clone());
+                    self.ui.show(
+                        candidates.clone(),
+                        selected_index,
+                        st.caret_rect,
+                        header.clone(),
+                    );
                     return EngineResponse::UpdateComposition {
                         display_text,
                         candidates,
@@ -729,8 +777,12 @@ impl EngineCore {
                     let (candidates, selected_index) = st.active_candidates();
                     let header = st.clause_header();
                     let active_clause_utf16 = st.active_clause_utf16();
-                    self.ui
-                        .show(candidates.clone(), selected_index, st.caret_rect, header.clone());
+                    self.ui.show(
+                        candidates.clone(),
+                        selected_index,
+                        st.caret_rect,
+                        header.clone(),
+                    );
                     return EngineResponse::UpdateComposition {
                         display_text,
                         candidates,
@@ -751,8 +803,12 @@ impl EngineCore {
                     let (candidates, selected_index) = st.active_candidates();
                     let header = st.clause_header();
                     let active_clause_utf16 = st.active_clause_utf16();
-                    self.ui
-                        .show(candidates.clone(), selected_index, st.caret_rect, header.clone());
+                    self.ui.show(
+                        candidates.clone(),
+                        selected_index,
+                        st.caret_rect,
+                        header.clone(),
+                    );
                     return EngineResponse::UpdateComposition {
                         display_text,
                         candidates,
@@ -939,8 +995,17 @@ impl EngineCore {
             return vec![clause];
         }
 
-        let exact_learned = self.profiler.lookup_exact(raw);
-        let profile_snippet = self.profiler.format_for_prompt();
+        let private = self.snippets.private_values();
+        if private.contains_in(raw) {
+            let mut clause = ClauseState::new(Candidate {
+                text: raw.to_string(),
+                label: CandidateKind::RawAscii,
+            });
+            clause.fetched_alts = true;
+            return vec![clause];
+        }
+        let exact_learned = self.profiler.lookup_exact(raw, &private);
+        let profile_snippet = self.profiler.format_for_prompt(&private);
         let cache_key = Self::cache_key(context, raw);
 
         // 1. Check local LRU / Speculative Prefetch cache first (0ms hit!)
@@ -956,8 +1021,10 @@ impl EngineCore {
         } else {
             let run_zenz = !kata.chars().any(|c| c.is_ascii_alphabetic());
             let (llm_res, zenz_res) = std::thread::scope(|s| {
-                let llm_handle =
-                    s.spawn(|| self.llm.convert_segmented(context, raw, &hira, &profile_snippet));
+                let llm_handle = s.spawn(|| {
+                    self.llm
+                        .convert_segmented(context, raw, &hira, &profile_snippet)
+                });
                 let zenz_handle = s.spawn(|| {
                     if run_zenz {
                         self.llm.convert_zenz(context, &kata)
@@ -1107,6 +1174,42 @@ impl EngineCore {
 mod tests {
     use super::*;
     use crate::llm::LlmConfig;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn isolated_core(config: LlmConfig, snippets: &str) -> (TempDir, EngineCore) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        fs::write(path.join("snippets.json"), snippets).unwrap();
+        let core = EngineCore::new(
+            Arc::new(LlmClient::new(config)),
+            Arc::new(UserProfiler::load_from(path.join("profile.json"))),
+            Arc::new(PersonalSnippets::load_from(path.join("snippets.json"))),
+            Arc::new(TrainingLogger::new(path.join("train.jsonl"))),
+            Arc::new(StructuredStorage::open_at(path.join("test.db")).unwrap()),
+            CandidateUiHandle::spawn(),
+        );
+        (dir, core)
+    }
+
+    const PRIVATE: &str = "test-only@example.invalid";
+
+    fn offline_core() -> (TempDir, EngineCore, tiny_http::Server) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let config = LlmConfig {
+            endpoint_url: format!("http://{}/api/chat", server.server_addr()),
+            model: "test".into(),
+            zenz_url: None,
+            api_key: None,
+            timeout_ms: 2000,
+        };
+        let snippets = serde_json::json!({"snippets": {"めーる": [PRIVATE], "egao": ["😀"]}});
+        let (dir, mut core) = isolated_core(config, &snippets.to_string());
+        // Disable background network activity. Only explicit conversions contact the mock.
+        core.live_convert_enabled = false;
+        assert!(core.llm.try_claim_preload());
+        (dir, core, server)
+    }
 
     fn send_str(core: &EngineCore, sid: u64, s: &str) {
         for ch in s.chars() {
@@ -1114,8 +1217,8 @@ mod tests {
             core.handle(EngineRequest::KeyDown {
                 session_id: sid,
                 vkey: vk,
-                ch: Some(ch),
-                shift: false,
+                ch: (ch != ' ').then_some(ch),
+                shift: ch == ' ',
                 ctrl: false,
                 alt: false,
                 context: ContextSnapshot::default(),
@@ -1137,18 +1240,7 @@ mod tests {
 
     #[test]
     fn shift_space_handles_fullwidth_and_raw_space() {
-        let tmp = std::env::temp_dir().join(format!(
-            "ai_ime_shift_space_test_{}.json",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&tmp);
-        let llm = Arc::new(LlmClient::new(LlmConfig::from_env()));
-        let profiler = Arc::new(UserProfiler::load_from(tmp.clone()));
-        let snippets = Arc::new(PersonalSnippets::load_default());
-        let training_log = Arc::new(TrainingLogger::load_default());
-        let storage = Arc::new(StructuredStorage::open_at(tmp.with_extension("db")).unwrap());
-        let ui = CandidateUiHandle::spawn();
-        let core = EngineCore::new(llm, profiler, snippets, training_log, storage, ui);
+        let (_dir, core, _server) = offline_core();
 
         // 1. Empty buffer + Shift+Space -> Full-width space (　)
         let r_fw = core.handle(EngineRequest::KeyDown {
@@ -1185,27 +1277,254 @@ mod tests {
             alt: false,
             context: ContextSnapshot::default(),
         });
-        assert!(matches!(r_raw, EngineResponse::UpdateComposition { ref display_text, .. } if display_text == "docker "));
+        assert!(
+            matches!(r_raw, EngineResponse::UpdateComposition { ref display_text, .. } if display_text == "docker ")
+        );
+    }
 
-        let _ = std::fs::remove_file(&tmp);
+    fn display(response: EngineResponse) -> String {
+        match response {
+            EngineResponse::UpdateComposition { display_text, .. } => display_text,
+            other => panic!("expected composition, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn escape_backspace_and_focus_are_session_local() {
+        let (_dir, core, _server) = offline_core();
+        send_str(&core, 1, "kana");
+        send_str(&core, 2, "egao");
+        assert_eq!(display(send_vk(&core, 1, VK_BACK)), "か");
+        assert_eq!(display(send_vk(&core, 2, VK_SPACE)), "😀");
+        assert_eq!(display(send_vk(&core, 2, VK_ESCAPE)), "えがお");
+        assert!(matches!(
+            send_vk(&core, 2, VK_ESCAPE),
+            EngineResponse::Cancel
+        ));
+        assert!(matches!(
+            send_vk(&core, 2, VK_RETURN),
+            EngineResponse::PassThrough
+        ));
+        assert!(
+            matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "か")
+        );
+        core.handle(EngineRequest::FocusChanged {
+            session_id: 1,
+            focused: false,
+        });
+        assert!(matches!(
+            core.handle(EngineRequest::UndoLastCommit { session_id: 1 }),
+            EngineResponse::PassThrough
+        ));
+    }
+
+    #[test]
+    fn ctrl_and_alt_shortcuts_do_not_change_the_composition() {
+        let (_dir, core, _server) = offline_core();
+        send_str(&core, 1, "ka");
+        for (ctrl, alt) in [(true, false), (false, true)] {
+            let response = core.handle(EngineRequest::KeyDown {
+                session_id: 1,
+                vkey: 65,
+                ch: Some('a'),
+                shift: false,
+                ctrl,
+                alt,
+                context: ContextSnapshot::default(),
+            });
+            assert!(matches!(response, EngineResponse::PassThrough));
+        }
+        assert!(
+            matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "か")
+        );
+    }
+
+    #[test]
+    fn undo_uses_utf16_and_can_only_be_consumed_once() {
+        let (_dir, core, _server) = offline_core();
+        send_str(&core, 1, "egao");
+        send_vk(&core, 1, VK_SPACE);
+        assert!(
+            matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "😀")
+        );
+        let undo = EngineRequest::UndoLastCommit { session_id: 1 };
+        assert!(
+            matches!(core.handle(undo.clone()), EngineResponse::UndoCommit {
+            delete_utf16_len: 2, restore_display
+        } if restore_display == "えがお")
+        );
+        assert!(matches!(core.handle(undo), EngineResponse::PassThrough));
+    }
+
+    #[test]
+    fn private_commits_and_rejected_snippets_never_train() {
+        let (dir, core, server) = offline_core();
+        for key in [VK_RETURN, 0x31, 0x32] {
+            send_str(&core, 1, "me-ru");
+            assert_eq!(display(send_vk(&core, 1, VK_SPACE)), PRIVATE);
+            let expected = if key == 0x32 { "めーる" } else { PRIVATE };
+            assert!(
+                matches!(send_vk(&core, 1, key), EngineResponse::Commit { text } if text == expected)
+            );
+        }
+        send_str(&core, 1, "me-ru");
+        send_vk(&core, 1, VK_SPACE);
+        let auto = core.handle(EngineRequest::KeyDown {
+            session_id: 1,
+            vkey: 65,
+            ch: Some('a'),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot::default(),
+        });
+        assert!(
+            matches!(auto, EngineResponse::CommitAndStart { commit_text, .. } if commit_text == PRIVATE)
+        );
+        assert!(!dir.path().join("profile.json").exists());
+        assert!(!dir.path().join("train.jsonl").exists());
+        assert_eq!(
+            core.storage
+                .export_sft_jsonl(&dir.path().join("sft"))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            core.storage
+                .export_dpo_jsonl(&dir.path().join("dpo"))
+                .unwrap(),
+            0
+        );
+        assert!(server.try_recv().unwrap().is_none());
+    }
+
+    // Observe the actual HTTP request, including system prompt and context, before replying.
+    fn reply_once(
+        server: tiny_http::Server,
+        reply: &'static str,
+    ) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut req = server
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(req.url(), "/api/chat");
+            let mut request = String::new();
+            req.as_reader().read_to_string(&mut request).unwrap();
+            let body = serde_json::json!({"message":{"content":reply}});
+            req.respond(tiny_http::Response::from_string(body.to_string()))
+                .unwrap();
+            request
+        })
+    }
+
+    #[test]
+    fn legacy_profile_and_context_are_filtered_before_http_and_storage() {
+        let (dir, core, server) = offline_core();
+        core.profiler.record_commit(1, "me-ru", PRIVATE);
+        core.profiler.record_commit(1, "work", "仕事");
+        core.profiler
+            .record_commit(1, "comit", r#"app="OldEditor" commit"#);
+        let reply = reply_once(
+            server,
+            "app=\"TextEdit\" commit\nコミット|app=\"TextEdit\" commit",
+        );
+        send_str(&core, 1, "comit");
+        let result = core.handle(EngineRequest::KeyDown {
+            session_id: 1,
+            vkey: VK_SPACE,
+            ch: None,
+            shift: false,
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot {
+                app_name: Some("TextEdit".into()),
+                left_context: format!("連絡先 {PRIVATE} です"),
+                window_title: Some(format!("下書き {PRIVATE}")),
+                caret_rect: None,
+            },
+        });
+        let body = reply.join().unwrap();
+        assert!(!body.contains(PRIVATE) && !body.contains("OldEditor"));
+        assert!(body.contains("仕事") && body.contains("TextEdit"));
+        assert!(
+            matches!(result, EngineResponse::UpdateComposition {display_text, candidates, ..}
+            if display_text == "commit" && candidates.iter().all(|c| !c.text.contains("TextEdit")))
+        );
+        send_vk(&core, 1, 0x32);
+        let path = dir.path();
+        assert_eq!(core.storage.export_sft_jsonl(&path.join("sft")).unwrap(), 1);
+        assert_eq!(core.storage.export_dpo_jsonl(&path.join("dpo")).unwrap(), 1);
+        for file in ["train.jsonl", "sft", "dpo"] {
+            let contents = fs::read_to_string(path.join(file)).unwrap();
+            assert!(!contents.contains(PRIVATE));
+            assert!(contents.contains("コミット"));
+        }
+    }
+
+    #[test]
+    fn multi_clause_navigation_and_commit_keep_utf16_offsets() {
+        let (_dir, core, server) = offline_core();
+        let reply = reply_once(server, "😀で|試す");
+        send_str(&core, 1, "egaodetamesu");
+        assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "😀で試す");
+        reply.join().unwrap();
+        for (key, span) in [(VK_RIGHT, (3, 2)), (VK_RIGHT, (3, 2)), (VK_LEFT, (0, 3))] {
+            assert!(
+                matches!(send_vk(&core, 1, key), EngineResponse::UpdateComposition {
+                active_clause_utf16, .. } if active_clause_utf16 == Some(span))
+            );
+        }
+        assert!(
+            matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "😀で試す")
+        );
+    }
+
+    #[test]
+    fn empty_model_output_falls_back_to_local_candidates() {
+        let (_dir, core, server) = offline_core();
+        let reply = reply_once(server, "");
+        send_str(&core, 1, "kana");
+        assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "かな");
+        reply.join().unwrap();
+        assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "カナ");
+        assert_eq!(display(send_vk(&core, 1, VK_UP)), "かな");
+        assert_eq!(display(send_vk(&core, 1, VK_UP)), "kana");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_swift_client_handles_cancel_and_reuses_socket() {
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+
+        let (dir, core, _server) = offline_core();
+        let client = dir.path().join("client");
+        let build = Command::new("swiftc")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../macos"))
+            .args(["Sources/UnixSocketClient.swift", "Tests/main.swift", "-o"])
+            .arg(&client)
+            .status()
+            .unwrap();
+        assert!(build.success());
+
+        // Darwin limits sun_path to 104 bytes. The default TMPDIR may be much longer.
+        let sockets = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = sockets.path().join("test.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            crate::pipe_server::serve_stream(stream.try_clone().unwrap(), stream, Arc::new(core));
+        });
+        let status = Command::new(client).arg(socket).status().unwrap();
+        assert!(status.success());
+        worker.join().unwrap();
     }
 
     #[test]
     #[ignore]
     fn live_e2e_multi_candidate_and_auto_learning() {
-        let tmp = std::env::temp_dir().join(format!(
-            "ai_ime_live_e2e_{}.json",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&tmp);
-
-        let llm = Arc::new(LlmClient::new(LlmConfig::from_env()));
-        let profiler = Arc::new(UserProfiler::load_from(tmp.clone()));
-        let snippets = Arc::new(PersonalSnippets::load_default());
-        let training_log = Arc::new(TrainingLogger::load_default());
-        let storage = Arc::new(StructuredStorage::open_at(tmp.with_extension("db")).unwrap());
-        let ui = CandidateUiHandle::spawn();
-        let core = EngineCore::new(llm, profiler, snippets, training_log, storage, ui);
+        let (_dir, core) = isolated_core(LlmConfig::from_env(), r#"{"snippets":{}}"#);
 
         // 1. Multi-candidate homophone on first Space + digit '2' quick commit
         send_str(&core, 1, "koukai");
@@ -1213,6 +1532,11 @@ mod tests {
         println!("1) koukai + Space -> {:?}", r1);
         let r1_commit = send_vk(&core, 1, 0x32); // '2'
         println!("   Digit '2' -> {:?}", r1_commit);
+
+        let EngineResponse::UpdateComposition { candidates, .. } = r1 else {
+            panic!("missing candidates");
+        };
+        assert!(matches!(r1_commit, EngineResponse::Commit { text } if text == candidates[1].text));
 
         // 2. Zero-effort auto-learning: cancel "tameapaka", split-commit "溜め" + "アパカ"
         send_str(&core, 2, "tameapaka");
@@ -1234,6 +1558,12 @@ mod tests {
         send_str(&core, 2, "tameapaka");
         let r2_after = send_vk(&core, 2, VK_SPACE);
         println!("2c) tameapaka (AFTER auto-learn) -> {:?}", r2_after);
+        let (EngineResponse::Commit { text: first }, EngineResponse::Commit { text: second }) =
+            (c1, c2)
+        else {
+            panic!("missing split commits");
+        };
+        assert_eq!(display(r2_after), format!("{first}{second}"));
         let _ = send_vk(&core, 2, VK_RETURN);
 
         // 3. Brand-new compound sentence using the auto-learned term!
@@ -1241,25 +1571,12 @@ mod tests {
         let r3 = send_vk(&core, 3, VK_SPACE);
         println!("3) compound 'tameapakawoutsu' -> {:?}", r3);
         let _ = send_vk(&core, 3, VK_RETURN);
-
-        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
     #[ignore]
     fn live_e2e_live_convert_and_typos() {
-        let tmp = std::env::temp_dir().join(format!(
-            "ai_ime_live_conv_e2e_{}.json",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&tmp);
-        let llm = Arc::new(LlmClient::new(LlmConfig::from_env()));
-        let profiler = Arc::new(UserProfiler::load_from(tmp.clone()));
-        let snippets = Arc::new(PersonalSnippets::load_default());
-        let training_log = Arc::new(TrainingLogger::load_default());
-        let storage = Arc::new(StructuredStorage::open_at(tmp.with_extension("db")).unwrap());
-        let ui = CandidateUiHandle::spawn();
-        let core = EngineCore::new(llm, profiler, snippets, training_log, storage, ui);
+        let (_dir, core) = isolated_core(LlmConfig::from_env(), r#"{"snippets":{}}"#);
 
         // 1. Live kanji conversion WITHOUT pressing Space (simulated human typing ~90ms/key)
         let mut last_display = String::new();
@@ -1287,11 +1604,13 @@ mod tests {
         send_str(&core, 701, "konichiha");
         let r_jp = send_vk(&core, 701, VK_SPACE);
         println!("2) Typo 'konichiha' + Space -> {:?}", r_jp);
+        assert_eq!(display(r_jp), "こんにちは");
         let _ = send_vk(&core, 701, VK_RETURN);
 
         send_str(&core, 702, "git comit -m fix");
         let r_en = send_vk(&core, 702, VK_SPACE);
         println!("3) Typo 'git comit -m fix' + Space -> {:?}", r_en);
+        assert_eq!(display(r_en), "git commit -m fix");
         let _ = send_vk(&core, 702, VK_RETURN);
 
         // 4. Verify NO over-prediction on "de-tabunnseki" (must NOT become "データ分析き"!)
@@ -1320,8 +1639,7 @@ mod tests {
         send_str(&core, 704, "deta-bunnseki");
         let r_typo = send_vk(&core, 704, VK_SPACE);
         println!("5) Typo 'deta-bunnseki' + Space -> {:?}", r_typo);
+        assert_eq!(display(r_typo), "データ分析");
         let _ = send_vk(&core, 704, VK_RETURN);
-
-        let _ = std::fs::remove_file(&tmp);
     }
 }

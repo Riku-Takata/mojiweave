@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 

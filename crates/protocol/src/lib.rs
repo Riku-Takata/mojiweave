@@ -87,9 +87,7 @@ pub enum EngineResponse {
         active_clause_utf16: Option<(usize, usize)>,
     },
     /// Commit the text into the document and end the composition.
-    Commit {
-        text: String,
-    },
+    Commit { text: String },
     /// Commit the current converted text and immediately start a new composition with `next_display_text`.
     CommitAndStart {
         commit_text: String,
@@ -117,5 +115,63 @@ impl EngineResponse {
         let mut s = serde_json::to_string(self)?;
         s.push('\n');
         Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_responses_are_ndjson_strings() {
+        assert_eq!(
+            EngineResponse::Cancel.to_json_line().unwrap(),
+            "\"Cancel\"\n"
+        );
+        assert_eq!(
+            EngineResponse::PassThrough.to_json_line().unwrap(),
+            "\"PassThrough\"\n"
+        );
+    }
+
+    #[test]
+    fn composition_keeps_unicode_and_escapes_embedded_newlines() {
+        let response = EngineResponse::UpdateComposition {
+            display_text: "😀\n入力".into(),
+            candidates: vec![Candidate {
+                text: "😀".into(),
+                label: CandidateKind::AiBest,
+            }],
+            selected_index: 0,
+            clause_header: None,
+            active_clause_utf16: Some((0, 2)),
+        };
+        let line = response.to_json_line().unwrap();
+        assert_eq!(line.lines().count(), 1);
+        assert!(
+            matches!(serde_json::from_str::<EngineResponse>(&line).unwrap(),
+            EngineResponse::UpdateComposition { display_text, active_clause_utf16: Some((0, 2)), .. }
+            if display_text == "😀\n入力")
+        );
+    }
+
+    #[test]
+    fn accepts_old_clients_and_full_width_session_ids() {
+        let line = r#"{"KeyDown":{"session_id":18446744073709551615,"vkey":27,"ch":null,"shift":false,"alt":false,"ctrl":false,"context":{"left_context":""}}}"#;
+        let req: EngineRequest = serde_json::from_str(line).unwrap();
+        assert!(req.to_json_line().unwrap().ends_with('\n'));
+        assert!(matches!(
+            req,
+            EngineRequest::KeyDown {
+                session_id: u64::MAX,
+                ch: None,
+                context: ContextSnapshot {
+                    caret_rect: None,
+                    window_title: None,
+                    ..
+                },
+                ..
+            }
+        ));
     }
 }
