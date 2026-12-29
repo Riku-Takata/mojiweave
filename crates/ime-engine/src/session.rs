@@ -529,6 +529,7 @@ impl EngineCore {
                 before: String,
                 target: String,
                 after: String,
+                full_kana: String,
             },
         }
 
@@ -552,11 +553,13 @@ impl EngineCore {
                     .unwrap_or(false)
             {
                 let (before, target, after) = st.surrounding_for_active();
+                let full_kana = romaji_to_hiragana(&st.raw_buffer);
                 PendingNetwork::ClauseAlts {
                     active_idx: st.active_clause,
                     before,
                     target,
                     after,
+                    full_kana,
                 }
             } else {
                 PendingNetwork::None
@@ -604,7 +607,10 @@ impl EngineCore {
                 before,
                 target,
                 after,
+                full_kana,
             } => {
+                let lex_match = self.lexicon.clause_alternatives(&target, &full_kana);
+                let reading_hint = lex_match.as_ref().map(|(r, _)| r.as_str());
                 let profile_snippet = self
                     .profiler
                     .format_for_prompt(&self.snippets.private_values());
@@ -612,11 +618,12 @@ impl EngineCore {
                     &before,
                     &target,
                     &after,
+                    reading_hint,
                     &profile_snippet,
                 ) {
                     Ok((list, elapsed)) => {
                         println!(
-                            "[CLAUSE_ALT] target=\"{target}\" -> {:?} ({} ms)",
+                            "[CLAUSE_ALT] target=\"{target}\" reading={reading_hint:?} -> {:?} ({} ms)",
                             list,
                             elapsed.as_millis()
                         );
@@ -633,6 +640,11 @@ impl EngineCore {
                 if let Some(clause) = st.clauses.get_mut(active_idx) {
                     for alt in alts {
                         clause.push_unique(alt, CandidateKind::AiBest);
+                    }
+                    if let Some((_, lex_alts)) = lex_match {
+                        for alt in lex_alts.into_iter().take(3 * MAX_VISIBLE_ROWS) {
+                            clause.push_unique(alt, CandidateKind::Kanji);
+                        }
                     }
                     clause.fetched_alts = true;
                     if clause.candidates.len() > 1 {
@@ -1580,6 +1592,50 @@ mod tests {
         }
         assert!(
             matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "😀で試す")
+        );
+    }
+
+    #[test]
+    fn multi_clause_alternatives_include_lexicon_homophones_and_pass_reading() {
+        let (_dir, mut core, server) = offline_core();
+        core.lexicon = Lexicon::from_data("かんじ\tword\t完治\t幹事\t感じ\t漢字\n".into());
+        let worker = std::thread::spawn(move || {
+            let mut first = server.recv().unwrap();
+            let mut body1 = String::new();
+            first.as_reader().read_to_string(&mut body1).unwrap();
+            first
+                .respond(tiny_http::Response::from_string(
+                    serde_json::json!({"message": {"content": "違う|感じの|使い方"}}).to_string(),
+                ))
+                .unwrap();
+
+            let mut second = server.recv().unwrap();
+            let mut body2 = String::new();
+            second.as_reader().read_to_string(&mut body2).unwrap();
+            second
+                .respond(tiny_http::Response::from_string(
+                    serde_json::json!({"message": {"content": "感じの|かんじの"}}).to_string(),
+                ))
+                .unwrap();
+            body2
+        });
+
+        send_str(&core, 1, "chigaukanjinotsukaikata");
+        assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "違う感じの使い方");
+        assert_eq!(display(send_vk(&core, 1, VK_RIGHT)), "違う感じの使い方");
+
+        let EngineResponse::UpdateComposition { candidates, .. } = send_vk(&core, 1, VK_SPACE)
+        else {
+            panic!("expected candidates");
+        };
+        let texts: Vec<&str> = candidates.iter().map(|c| c.text.as_str()).collect();
+        assert!(texts.contains(&"漢字の"), "missing 漢字の in {texts:?}");
+        assert!(texts.contains(&"幹事の"), "missing 幹事の in {texts:?}");
+
+        let alt_req_body = worker.join().unwrap();
+        assert!(
+            alt_req_body.contains(r#"reading=\"かんじ\""#),
+            "expected reading hint in {alt_req_body}"
         );
     }
 

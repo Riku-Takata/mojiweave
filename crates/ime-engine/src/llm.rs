@@ -170,10 +170,11 @@ left_context=\"明日の会議の資料を\" raw=\"shuseisuru\" kana=\"しゅう
 
 /// Compact prompt for generating alternative candidates for a single selected clause/word.
 const CLAUSE_ALT_SYSTEM_PROMPT: &str = "\
-日本語/英語IMEの単語・文節の再変換エンジン。指定された対象文節(target)と同じ読み・意味の別表記候補（漢字/ひらがな/カタカナ/英字/同音異義語）を、前後文脈に合う順で最大4件、| 区切りで1行のみ出力せよ。説明禁止。
+日本語/英語IMEの単語・文節の再変換エンジン。指定された対象文節(target)と同じ読みの同音異義語・別表記候補（意味の異なる漢字・ひらがな・カタカナ・英字を含む）を、前後文脈に合う順で最大6件、| 区切りで1行のみ出力せよ。説明禁止。
 例:
 before=\"Rustで\" target=\"IMEを\" after=\"作る\" -> IMEを|イメを|imeを|いめを
 before=\"RustでIMEを\" target=\"作る\" after=\"\" -> 作る|つくる|創る|造る
+before=\"普通の変換とは違う\" target=\"感じの\" reading=\"かんじ\" after=\"使い方\" -> 漢字の|感じの|幹事の|かんじの|カンジの
 before=\"明日の会議の資料を\" target=\"修正する\" after=\"\" -> 修正する|修整する|しゅうせいする";
 
 impl LlmClient {
@@ -413,6 +414,7 @@ impl LlmClient {
         before: &str,
         target: &str,
         after: &str,
+        reading: Option<&str>,
         profile_snippet: &str,
     ) -> Result<(Vec<String>, Duration), String> {
         let started = Instant::now();
@@ -421,17 +423,20 @@ impl LlmClient {
         } else {
             format!("{CLAUSE_ALT_SYSTEM_PROMPT}{profile_snippet}")
         };
-        let fields = [
+        let mut fields = vec![
             format!(r#"before="{before}""#),
             format!(r#"target="{target}""#),
-            format!(r#"after="{after}""#),
         ];
+        if let Some(r) = reading.filter(|s| !s.is_empty()) {
+            fields.push(format!(r#"reading="{r}""#));
+        }
+        fields.push(format!(r#"after="{after}""#));
         let user_prompt = fields.join(" ");
         let raw_content = self.post_chat(
             "alternatives",
             &system_prompt,
             &user_prompt,
-            48,
+            96,
             Some(&["\n"]),
         )?;
         let alts = parse_pipe_segments(&raw_content, &fields);

@@ -63,6 +63,136 @@ impl Lexicon {
         }
         None
     }
+
+    /// Infers the reading of `target` (or its stem before trailing hiragana particles)
+    /// from `full_kana` and returns `(stem_reading, clause_alternatives)` from the local lexicon.
+    pub fn clause_alternatives(
+        &self,
+        target: &str,
+        full_kana: &str,
+    ) -> Option<(String, Vec<String>)> {
+        if self.offsets.is_empty() || target.is_empty() || full_kana.is_empty() {
+            return None;
+        }
+
+        let is_kana = |c: char| ('ぁ'..='ゖ').contains(&c) || c == 'ー';
+
+        // Build candidate (prefix, core, suffix) splits in priority order:
+        // Strip 0, 1, 2, ... trailing hiragana characters so words ending with okurigana
+        // (e.g. "感じ" in "感じの") are tried before over-stripping to "感" + "じの".
+        let chars: Vec<(usize, char)> = target.char_indices().collect();
+        let mut suffix_cuts = vec![target.len()];
+        for &(byte_idx, c) in chars.iter().rev() {
+            if byte_idx == 0 || !is_kana(c) {
+                break;
+            }
+            suffix_cuts.push(byte_idx);
+        }
+
+        let mut splits: Vec<(&str, &str, &str)> = Vec::new();
+        for &cut in &suffix_cuts {
+            let stem = &target[..cut];
+            let suffix = &target[cut..];
+            if !stem.is_empty() {
+                splits.push(("", stem, suffix));
+            }
+        }
+        // Also try splitting at the last kana -> non-kana transition inside each stem
+        // (e.g. "違う感じの" -> ("違う", "感じ", "の")).
+        for &cut in &suffix_cuts {
+            let stem = &target[..cut];
+            let suffix = &target[cut..];
+            let stem_chars: Vec<(usize, char)> = stem.char_indices().collect();
+            for pair in stem_chars.windows(2).rev() {
+                let ((_, prev_c), (cur_idx, cur_c)) = (pair[0], pair[1]);
+                if is_kana(prev_c) && !is_kana(cur_c) {
+                    let prefix = &stem[..cur_idx];
+                    let core = &stem[cur_idx..];
+                    if !prefix.is_empty() && !core.is_empty() {
+                        splits.push((prefix, core, suffix));
+                    }
+                    break;
+                }
+            }
+        }
+
+        let kana_bounds: Vec<usize> = full_kana
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(full_kana.len()))
+            .collect();
+
+        for (prefix, core, suffix) in splits {
+            if core.chars().all(is_kana) {
+                if full_kana.contains(core) {
+                    for kind in ["word", "person", "surname", "given"] {
+                        let hits = self.lookup(core, kind);
+                        if !hits.is_empty() {
+                            let alts = hits
+                                .into_iter()
+                                .map(|w| format!("{prefix}{w}{suffix}"))
+                                .collect();
+                            return Some((core.to_string(), alts));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let found = self.find_reading_in_kana(core, suffix, full_kana, &kana_bounds);
+            if let Some((reading, kind)) = found {
+                let hits = self.lookup(&reading, kind);
+                if !hits.is_empty() {
+                    let alts = hits
+                        .into_iter()
+                        .map(|w| format!("{prefix}{w}{suffix}"))
+                        .collect();
+                    return Some((reading, alts));
+                }
+            }
+        }
+
+        None
+    }
+
+    fn find_reading_in_kana(
+        &self,
+        core: &str,
+        suffix: &str,
+        full_kana: &str,
+        kana_bounds: &[usize],
+    ) -> Option<(String, &'static str)> {
+        let total_chars = kana_bounds.len().saturating_sub(1);
+        let min_len = if core.chars().count() == 1 { 1 } else { 2 };
+        let max_len = 12usize.min(total_chars);
+
+        for kind in ["word", "person", "surname", "given"] {
+            // 1. Prefer substrings directly preceding `suffix` in `full_kana`
+            if !suffix.is_empty() {
+                for (suffix_byte, _) in full_kana.match_indices(suffix) {
+                    if let Ok(end_char) = kana_bounds.binary_search(&suffix_byte) {
+                        for len in (min_len..=max_len.min(end_char)).rev() {
+                            let sub = &full_kana[kana_bounds[end_char - len]..kana_bounds[end_char]];
+                            if self.lookup(sub, kind).contains(&core) {
+                                return Some((sub.to_string(), kind));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Fallback: scan substrings of `full_kana` (longer readings first)
+            for len in (min_len..=max_len).rev() {
+                for start_char in 0..=(total_chars - len) {
+                    let sub = &full_kana[kana_bounds[start_char]..kana_bounds[start_char + len]];
+                    if self.lookup(sub, kind).contains(&core) {
+                        return Some((sub.to_string(), kind));
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -78,5 +208,24 @@ mod tests {
         assert!(dict.lookup("あ", "word").is_empty());
         assert!(dict.lookup("あい", "person").is_empty());
         assert!(Lexicon::default().lookup("あき", "word").is_empty());
+    }
+
+    #[test]
+    fn clause_alternatives_finds_homophones_with_particles_and_prefixes() {
+        let dict = Lexicon::from_data("かんじ\tword\t完治\t幹事\t感じ\t漢字\n".into());
+        let full_kana = "ふつうのへんかんとはちがうかんじのつかいかた";
+
+        let (reading, alts) = dict.clause_alternatives("感じの", full_kana).unwrap();
+        assert_eq!(reading, "かんじ");
+        assert!(alts.contains(&"漢字の".to_string()));
+        assert!(alts.contains(&"幹事の".to_string()));
+
+        let (reading2, alts2) = dict.clause_alternatives("違う感じの", full_kana).unwrap();
+        assert_eq!(reading2, "かんじ");
+        assert!(alts2.contains(&"違う漢字の".to_string()));
+
+        let (reading3, alts3) = dict.clause_alternatives("かんじの", full_kana).unwrap();
+        assert_eq!(reading3, "かんじ");
+        assert!(alts3.contains(&"漢字の".to_string()));
     }
 }
