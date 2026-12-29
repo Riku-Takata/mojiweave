@@ -1,19 +1,33 @@
-# MojiWeave — ローカル完結・自分専用に育つ macOS / Windows ネイティブ AI-IME
+# MojiWeave — ローカル完結・自分の入力履歴から育つ macOS / Windows ネイティブ AI-IME
 
 **MojiWeave** は、CapsLock などのモード切り替えを廃止し、ローマ字入力のままローカル LLM（Ollama / `llama-server`）で日本語・英語・カタカナ・顔文字・絵文字をシームレスに織り上げる、Rust + InputMethodKit (Swift) / TSF (COM DLL) 製のクロスプラットフォーム IME です。
 
-使うほどあなた自身の語彙・文体・書き癖をローカルに蓄積し、Mac・Windows 間で同期しながら、将来的に自分専用の LoRA 変換モデルへと育てていくことができます。
+最大の特徴は、**「普段どおりタイピングするだけで、自分の入力履歴・選好データが SFT / DPO 学習用データセットとして自動蓄積・集約され、将来的に自分専用の LoRA 変換モデルへ育てられる」** ことです。
 
 > **コンセプト：クラウドに全打鍵を送らず、自分のマシンだけで「自分専用の IME」を育てる**
-> - すべての推論・辞書・確定ログ・スニペットは **自分の PC（＋自宅/サブ機 GPU サーバー）内で完結**。
-> - 普段どおりタイピングするだけで、SQLite（WAL）に **SFT / DPO（選好学習）データ** が場面別（`coding` / `research` / `note` / `chat` / `general`）に自動蓄積されます。
-> - Mac と Windows の複数端末を使っている場合も、Tailscale 経由のサブ機ハブで学習語彙と学習ログを自動同期できます。
+> - すべての推論・辞書・確定ログ・プライベートスニペットは **自分の PC（＋自宅/サブ機 GPU サーバー）内で完結**。
+> - Mac と Windows の複数端末で使っても、**各端末のローカル SQLite → サブ機ハブの SQLite** へ学習ログが自動集約され、変換語彙は双方向同期（CRDT）されます。
+> - 個人情報・秘密情報（`personal_snippets.json`）は、LLM 送信・学習ログ記録・端末間同期のすべてから自動除外されます。
 
 ---
 
-## 現在の全体構成（アーキテクチャ）
+## 目次
+1. [全体アーキテクチャ](#全体アーキテクチャ)
+2. [変換・補完の仕組み](#変換補完の仕組み)
+3. [学習データの蓄積・収集内容・マルチデバイス集約（最大の特徴）](#学習データの蓄積収集内容マルチデバイス集約最大の特徴)
+4. [何ができるか（変換イメージ）＆ キー操作](#何ができるか変換イメージ-キー操作)
+5. [読みと人名変換・ローカル辞書](#読みと人名変換ローカル辞書)
+6. [環境構築（セットアップ）](#環境構築セットアップ)
+7. [マルチデバイス運用（Tailscale 同期ハブ & Auto-Sync）](#マルチデバイス運用tailscale-同期ハブ--auto-sync)
+8. [CLI ユーティリティ一覧](#cli-ユーティリティ一覧)
+9. [トラブルシューティング・不具合報告](#トラブルシューティング不具合報告)
+10. [リポジトリ構成・ライセンス](#リポジトリ構成ライセンス)
 
-1 台の PC でも動作しますが、現在の推奨・標準構成は **Mac / Windows のクライアント端末 ＋ サブ機 GPU サーバー（Tailscale 経由 HTTPS）** です。
+---
+
+## 全体アーキテクチャ
+
+1 台の PC でも動作しますが、標準・推奨構成は **Mac / Windows のクライアント端末 ＋ サブ機 GPU サーバー（Tailscale Serve 経由 HTTPS）** です。
 
 ```text
 [  macOS  ] AiIme.app (InputMethodKit / Swift)   ── Unix Socket ──┐
@@ -23,25 +37,124 @@
                                                                   │     ・非同期ライブ漢字変換 & 先読みキャッシュ
                                                                   │     ・ローカル辞書 (JMdict / JMnedict / 絵文字・顔文字)
                                                                   │     ・ローカル専用プライベートスニペット
-                                                                  │     ・学習プロファイル (user_profile.json / CRDT)
-                                                                  │     ・SQLite WAL (commits / preferences)
+                                                                  │     ・ローカル SQLite (バッファ) + user_profile.json
                                                                   ▼  Tailscale HTTPS (または localhost)
                                                        [ サブ機 GPU サーバー / ローカル ]
                                                        ├─ Ollama (gemma4:12b, keep_alive: 5m, 先読みロード)
                                                        ├─ llama-server (zenz-v3.2-small, ~40ms 高速変換)
-                                                       └─ ime-engine --sync-server (Mac ⇔ Win 学習データ同期ハブ)
+                                                       └─ ime-engine --sync-server (同期ハブ)
+                                                           └ 集約 SQLite (data/ai_ime.db: 全端末の学習データ蓄積)
 ```
 
-- **サブ機 GPU サーバー構成のメリット**:
-  - メイン PC（Mac / Windows）は軽量なフロントエンドと常駐エンジンのみで動作し、CPU / メモリ負荷が極めて低い。
-  - サブ機の Ollama は `keep_alive: "5m"` で無操作時に **VRAM を自動解放** し、入力開始時に裏で自動プリロードするため、研究や画像処理など他の GPU 作業と両立できます。
+- **サブ機 GPU サーバー構成**:
+  - メイン PC（Mac / Windows）は軽量なフロントエンド＋常駐エンジンのみで動作し、CPU / メモリ負荷が極めて低い。
+  - サブ機の Ollama は `keep_alive: "5m"` で無操作時に **VRAM を自動解放** し、入力開始時に裏で自動プリロードするため、研究や画像処理などの GPU 作業と両立できます。
   - （任意）`zenz-v3.2-small`（VRAM 約 0.3 GB）を併用すると、約 40ms の超高速かな漢字変換とライブ変換が有効になります。
 - **1 台構成（最小構成）**:
   - 同一 PC 上の `http://127.0.0.1:11434/api/chat`（Ollama）に接続するだけでそのまま動作します。
 
 ---
 
-## 主な機能（変換イメージ）
+## 変換・補完の仕組み
+
+MojiWeave は「打鍵時の 0ms レスポンス」と「文脈を踏まえた高精度 AI 変換」を両立するため、**入力中・変換時・確定後** の 3 段階で処理を行います。
+
+### 1. 入力中（Space を押す前）
+1. **0ms ローカル「かな／英字」自動プレビュー (`smart_live_preview`)**
+   - 打鍵ごとにローカルで即座に日本語（ひらがな）か英語/コード入力かを判定し、モード切替なしでプレビュー表示します。
+2. **非同期ライブ漢字変換 (`maybe_spawn_live_convert`)**
+   - 英語入力を除外したうえで、助詞や句読点などの安全な文節境界（`は` `が` `を` `に` `で` `の` `と` `も` `へ` `。` `、` `です` `ます` `した`）に達したタイミングで、裏スレッドから `zenz-v3.2-small`（~40ms）を呼び出してライブ漢字変換します。
+   - 未入力文字の先読み重複を防ぐ境界チェックと、不自然に短い出力を弾く切り詰めガードを備えています。
+3. **投機的先読みキャッシュ (`schedule_speculative_prefetch`)**
+   - `gemma4:12b` が VRAM に載っている状態で入力が **180ms 停止** すると、現在の文脈・アプリ名・学習語彙を添えて裏で分節変換を先読みし、`conversion_cache` に保存します。これにより `Space` を押した瞬間に **0ms キャッシュヒット** できます。
+
+### 2. 変換時（`Space` / `Tab`）の優先順位
+`Space` を押すと、以下の優先順位で候補を組み立てます（`Tab` は変換前の人名辞書分割専用）：
+
+1. **プライベートスニペット (`personal_snippets.json`)**: 0ms ローカル一致。LLM へは一切送信しません。
+2. **技術略語の保護**: `ime` → `IME`、`vram` → `VRAM`、`qgis` → `QGIS` など、小文字で打った技術略語を先頭に保護します。
+3. **キャッシュ参照 または 並列 AI 推論**:
+   - 先読みキャッシュがあれば 0ms で取得。
+   - キャッシュミス時は、**`gemma4:12b`（文脈・アプリ名・学習済み語彙上位 40 件付き分節変換）** と **`zenz-v3.2-small`（かな漢字変換）** を並列実行します。
+4. **ローカル辞書・学習語彙・記号の統合**:
+   - 単文節では `user_profile.json` の完全一致学習語彙、ローカル辞書（JMdict / JMnedict）の人名・同音異義語、Google Mozc 由来の顔文字（366 種）・絵文字（1,925 種）、ひらがな・カタカナ・生英字を候補リストに統合します。
+   - 複数文節では `←` / `→` で文節を移動し、該当文節で再度 `Space` / `↓` を押すと、前後文脈と辞書読みヒント付きの文節別代替候補（`convert_clause_alternatives`）を取得します。
+
+### 3. 確定・キャンセル時の自動学習
+- **通常確定**: 確定した `raw_romaji -> committed` を `user_profile.json` と SQLite に自動記録します。
+- **キャンセル後の分割修正学習**: 変換失敗時に `Esc` / `Backspace` でキャンセルし、直後に手動で分割して確定すると、元の読みと結合結果を自動学習します。
+- **DPO 選好データの自動収集**: AI が最初に出した変換案（`initial_ai_proposal`）と異なる候補を選んで確定した場合、自動で `chosen`（採用）/ `rejected`（却下）ペアとして記録します。
+
+---
+
+## 学習データの蓄積・収集内容・マルチデバイス集約（最大の特徴）
+
+MojiWeave は **「日常のタイピングそのものを、自分専用モデルのための高品質な学習データ収集パイプラインにする」** ことを目的に設計されています。
+
+### 1. ローカル SQLite ＋ サブ機ハブ SQLite の 2 層構造
+
+```text
+[ Mac / Windows 各端末 ]                        [ サブ機ハブ (--sync-server) ]
+  ・確定時にまずローカル SQLite へ 0ms 保存         ・集約 SQLite (data/ai_ime.db) に全端末分を蓄積
+    (オフライン・サブ機停止中でも一切止まらない)       ├─ commits / preferences（Mac＋Win 全端末分）
+                                                     └─ remote_profile_entries（語彙 CRDT 状態）
+        ├── 学習ログ (commits / preferences) ────────────▶ 未送信分を一方向で冪等集約
+        └── 変換語彙 (user_profile.json) ◀──────────────▶ 端末別カウント (CRDT) で双方向同期
+```
+
+- **打鍵時は常にローカル完結（0ms）**: 確定時はまず端末側の `data/ai_ime.db` と `user_profile.json` に書き込みます。
+- **バックグラウンド同期でサブ機 SQLite へ集約**: Tailscale 経由でサブ機の `ime-engine --sync-server` に定期同期され、**サブ機の SQLite 1 つに Mac と Windows 全端末分の学習ログが集約** されます。
+- **LoRA / DPO 学習はサブ機だけで完結**: サブ機上で `--export-sft` / `--export-dpo` を実行するだけで、全端末分の学習用 JSONL を出力できます。
+
+### 2. 収集されるデータの内容（完全透明化）
+
+各端末およびサブ機ハブの SQLite（`data/ai_ime.db`）と関連ファイルには、以下のデータが保存されます。
+
+| 保存先 / テーブル | 用途 | 記録される主なフィールド |
+|---|---|---|
+| `commits` テーブル | **SFT（教師あり微調整）学習用** | `ts_epoch`, `session_id`, `domain`, `app_name`, `window_title`, `left_context`, `raw_romaji`, `kana`, `committed`, `commit_method`（`space_enter` / `digit` / `live_enter` / `auto_commit` 等） |
+| `preferences` テーブル | **DPO（選好学習）用** | `ts_epoch`, `domain`, `app_name`, `left_context`, `raw_romaji`, `kana`, `chosen`（最終確定）, `rejected`（却下された AI 初回提案）, `reason` |
+| `vocabulary` テーブル / `user_profile.json` | **即時パーソナライズ（プロンプト注入・完全一致優先）** | `raw_romaji`, `text`, `count`, `updated_epoch_secs`, `device_counts`（CRDT 用端末別カウント） |
+| `data/training_log.jsonl` | 追記型 JSONL バックアップログ | `commits` と同等の確定イベント |
+
+#### 自動ドメイン分類（`classify_domain`）
+アプリ名（`app_name`）とウィンドウタイトル（`window_title`）から、入力時の文体ドメインを自動で 5 分類して保存します。これにより、将来的に「論文用」「コード・技術記事用」「チャット用」などでデータを選別できます。
+
+- `coding`: VS Code / Cursor / Terminal / PowerShell / GitHub / `.rs` `.py` `.ts` 等
+- `research`: QGIS / ArcGIS / MATLAB / Word / Excel / Overleaf / LaTeX / arXiv / 論文・修論・衛星 等
+- `note`: Note / Obsidian / Notion / Zenn / Qiita 等
+- `chat`: Discord / Slack / LINE / Teams / X / Gmail 等
+- `general`: 上記以外
+
+### 3. プライバシー保護の境界（何が送られ、何が守られるか）
+
+- **絶対に外部送信・学習されない情報 (`personal_snippets.json`)**:
+  - `personal_snippets.json` に登録したメールアドレス・住所・所属・電話番号などの値は、**LLM リクエストの `left_context` / `app_name` / `window_title` からの自動除去、`commits` / `preferences` / `user_profile.json` への記録除外、および端末間同期からの除外** が徹底されます。
+- **推論サーバーへ送信される情報**:
+  - 変換や先読みの際、入力中のローマ字/かな、直前文脈（`left_context`）、アプリ名、ウィンドウタイトル（先頭 40 文字）、および `user_profile.json` の上位語彙（最大 40 件）が設定先の推論サーバーへ送られます。
+  - 推論を自分のマシン 1 台だけで完結させたい場合は、接続先を `http://127.0.0.1:...` に設定してください。
+- **ローカル保存形式**:
+  - `data/ai_ime.db`・`data/training_log.jsonl`・`user_profile.json`・`logs/` はローカルに平文で保存されます（いずれも `.gitignore` 対象）。
+
+### 4. LoRA / DPO 学習用データの確認とエクスポート
+
+```powershell
+# 蓄積件数・ドメイン別内訳・頻出語彙を確認（お試し LoRA 目安: 500 件 / 本番目安: 2,000 件）
+.\target\release\ime-engine.exe --stats
+
+# 重複間引き済みの SFT 学習用 JSONL を出力（Unsloth QLoRA 対応）
+.\target\release\ime-engine.exe --export-sft
+
+# DPO 選好学習用 JSONL (prompt / chosen / rejected) を出力
+.\target\release\ime-engine.exe --export-dpo
+```
+※ macOS では `"$HOME/Library/Application Support/MojiWeave/ime-engine"` に置き換えて実行します。
+
+---
+
+## 何ができるか（変換イメージ）＆ キー操作
+
+### 変換イメージ
 
 | 入力（モード切替なし） | 動作・変換結果 | 特徴 |
 |---|---|---|
@@ -53,9 +166,7 @@
 | `gomen` + `Space` | **`🙇` / `m(_ _)m` / `🙏`** | Google Mozc 由来の顔文字 366 種 ＋ 絵文字 1,925 種内蔵 |
 | 変換失敗 → `Esc` → 手動分割確定 | **次回から自動で 1 位に表示** | ショートカット不要の自動学習 |
 
----
-
-## キー操作チートシート
+### キー操作チートシート
 
 | 操作 | 動作 |
 |---|---|
@@ -94,9 +205,9 @@
 
 ---
 
-## セットアップ
+## 環境構築（セットアップ）
 
-### 1. 設定ファイル（`ai-ime.local.json`）
+### 1. 設定ファイルの作成（`ai-ime.local.json`）
 
 `ai-ime.example.json` をコピーして `ai-ime.local.json`（`.gitignore` 対象）を作成します。
 
@@ -136,7 +247,7 @@
 - Rust ツールチェーン（`rustup` / `cargo`）
 - Python 3（初回辞書ビルド用）
 
-> **推奨クローン先**: 後述の LaunchAgent 自動同期（`auto-sync`）を使う場合、macOS の TCC 保護を避けるため `~/Documents` 外（例: `~/mojiweave`）にクローンすることを推奨します。
+> **推奨クローン先**: LaunchAgent 自動同期（`auto-sync`）を使う場合、macOS の TCC 保護を避けるため `~/Documents` 外（例: `~/mojiweave`）にクローンすることを推奨します。
 
 #### ビルド・インストール
 ```bash
@@ -184,30 +295,32 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-startup.ps1
 
 ---
 
-### 4. プライベートスニペット（任意・完全ローカル）
+### 4. プライベートスニペットの設定（任意）
 
-エンジン初回起動時に生成される `personal_snippets.json`（`.gitignore` 対象）にメールアドレス・所属・住所などを登録しておくと、**LLM への送信・学習ログ記録・端末間同期から自動除外**されたうえで 0ms でローカル変換できます（ファイル保存だけで自動リロード）。
+初回起動時に生成される `personal_snippets.json`（`.gitignore` 対象）に読みと展開先を記入します（保存するだけで自動リロード）：
+
+```json
+{
+  "snippets": {
+    "めーる": ["you@example.com"],
+    "しょぞく": ["〇〇大学 〇〇研究室"]
+  }
+}
+```
 
 ---
 
-## マルチデバイス運用（同期ハブ & Auto-Sync）
+## マルチデバイス運用（Tailscale 同期ハブ & Auto-Sync）
 
-### 1. Mac / Windows 間の学習データ同期（Tailscale サブ機ハブ）
-
-サブ機を同期ハブにすることで、外部クラウドを使わずに Mac と Windows の学習データを自動共有できます。
-
-- **変換学習（`user_profile.json`・双方向）**: 端末別カウント（CRDT）でマージするためオフライン復帰後も競合せず、変換時はローカルメモリ参照のまま 0ms で動作します。
-- **学習ログ（`commits` / `preferences`・端末 → サブ機集約）**: 各端末の SQLite から未送信分を冪等にサブ機へ集約し、サブ機上で全端末分の `--export-sft` / `--export-dpo` を実行できます。
-- **プライバシー保護**: `personal_snippets.json` の登録値は同期前に自動除外されます。
-
-**サブ機（ハブ）側の起動例:**
+### 1. サブ機（ハブ）側で同期サーバーを起動
 ```powershell
+# ローカル 8082 番で SQLite 集約ハブを起動し、Tailscale Serve 経由で HTTPS 公開
 .\target\release\ime-engine.exe --sync-server --bind 127.0.0.1:8082 --token "YOUR_SECRET_TOKEN"
 tailscale serve --bg --https=8082 http://127.0.0.1:8082
 ```
+各端末の `ai-ime.local.json` に `sync_url`・`sync_token`・`device_id` を設定すると、バックグラウンドで自動同期が始まります。
 
 ### 2. リポジトリ自動最新化（Auto-Sync）
-
 Mac・Windows 双方で開発・利用する場合、`main` ブランチがクリーンな状態のときだけ 5 分ごとに `origin/main` を fast-forward 取得し、変更があった場合のみ自動で再ビルド・エンジン再起動を行うスクリプトを用意しています（作業ブランチ滞在中や未コミット変更がある間は自動スキップ）。
 
 - **macOS（LaunchAgent）**:
@@ -226,23 +339,15 @@ Mac・Windows 双方で開発・利用する場合、`main` ブランチがク�
 
 ---
 
-## CLI ユーティリティ ＆ LoRA / DPO 学習データ出力
-
-普段どおり入力するだけで、`data/ai_ime.db`（SQLite WAL）に確定履歴（`commits`）と AI 候補の却下ペア（`preferences`）が自動蓄積されます。
+## CLI ユーティリティ一覧
 
 | コマンド | 用途 |
 |---|---|
-| `ime-engine --stats` | 蓄積件数・ドメイン別内訳・頻出語彙を確認（お試し LoRA 目安: 500 件 / 本番目安: 2,000 件） |
+| `ime-engine --stats` | SQLite の蓄積件数・ドメイン別内訳・頻出語彙を確認 |
 | `ime-engine --export-sft [path]` | 重複間引き済みの SFT 学習用 JSONL を出力（Unsloth QLoRA 対応） |
 | `ime-engine --export-dpo [path]` | DPO 選好学習用 JSONL（`prompt` / `chosen` / `rejected`）を出力 |
 | `ime-engine --report` | 個人情報・ホスト名・トークンをマスクした環境診断サマリーを出力（Issue 報告用） |
-| `ime-engine --sync-server [--bind ADDR] [--token TOKEN]` | Tailscale ハブ用の学習データ同期サーバーを起動 |
-
-**実行パス例:**
-- **macOS**: `"$HOME/Library/Application Support/MojiWeave/ime-engine" --stats`
-- **Windows**: `.\target\release\ime-engine.exe --stats`
-
-> **データの取り扱いについて**: `data/ai_ime.db`・`data/training_log.jsonl`・`user_profile.json`・`logs/` はローカルに平文で保存されます。変換や先読みでは入力文字列・直前文脈・アプリ名・学習済み語彙が設定先の推論サーバーへ送られます（ローカル完結にしたい場合は接続先を `127.0.0.1` に設定してください）。
+| `ime-engine --sync-server [--bind ADDR] [--token TOKEN]` | Tailscale ハブ用の学習データ集約・同期サーバーを起動 |
 
 ---
 
@@ -271,8 +376,9 @@ Get-Content logs/diagnostics.jsonl -Tail 30 -Wait
 
 ---
 
-## リポジトリ構成
+## リポジトリ構成・ライセンス
 
+### ディレクトリ構成
 ```text
 .
 ├── crates/
@@ -286,10 +392,7 @@ Get-Content logs/diagnostics.jsonl -Tail 30 -Wait
 └── ai-ime.example.json # 設定テンプレート
 ```
 
----
-
-## ライセンス・謝辞
-
+### ライセンス・謝辞
 - 本プロジェクトのソースコードは [MIT License](LICENSE) の下で公開しています。
 - `data/emoticon.tsv` および `data/emoji_data.tsv` は [google/mozc](https://github.com/google/mozc)（BSD-3-Clause License）のオープンソース辞書データを利用しています。
 - ローカル辞書（`data/lexicon.tsv`）の生成元データには [EDRDG](https://www.edrdg.org/) の JMdict / JMnedict（CC BY-SA 4.0）を利用しています。
