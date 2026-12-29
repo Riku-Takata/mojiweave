@@ -232,18 +232,12 @@ pub fn smart_live_preview(raw: &str) -> String {
     {
         return raw.to_string();
     }
-    // Purely uppercase-initial short English word (e.g. "Rust", "Mac", "GitHub", "Note")
+    // Purely uppercase-initial short word (e.g. "Rust", "Mac", "Kagami", "GitHub", "Note")
     if raw.len() <= 10
         && raw.chars().all(|c| c.is_ascii_alphabetic())
         && raw.starts_with(|c: char| c.is_ascii_uppercase())
     {
-        let live_lower = romaji_to_hiragana_live(&raw.to_ascii_lowercase());
-        let trimmed = live_lower.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-        let kana_count = trimmed.chars().filter(|c| !c.is_ascii()).count();
-        if (trimmed.chars().any(|c| c.is_ascii_alphabetic()) && kana_count <= 3) || raw.len() <= 5
-        {
-            return raw.to_string();
-        }
+        return raw.to_string();
     }
 
     let live_kana = romaji_to_hiragana_live(raw);
@@ -454,6 +448,7 @@ mod tests {
         // Inline Shift uppercase does NOT wipe preceding or following hiragana!
         assert_eq!(smart_live_preview("kyouhaIMEwotsukuru"), "きょうはIMEをつくる");
         assert_eq!(smart_live_preview("Macdemotaiou"), "Macでもたいおう");
+        assert_eq!(smart_live_preview("Kagami"), "Kagami");
         assert_eq!(smart_live_preview("RustdeIMEwotsukuru"), "RustでIMEをつくる");
         assert_eq!(smart_live_preview("Windowsdeugoku"), "Windowsでうごく");
         // Single typo in a Japanese sentence does NOT revert the whole sentence to romaji!
