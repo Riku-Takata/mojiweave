@@ -18,6 +18,7 @@ mod romaji;
 mod session;
 mod snippets;
 mod storage;
+mod sync;
 mod training_log;
 
 use candidate_ui::CandidateUiHandle;
@@ -26,6 +27,7 @@ use profile::UserProfiler;
 use session::EngineCore;
 use snippets::PersonalSnippets;
 use storage::StructuredStorage;
+use sync::{SyncConfig, SyncHandle};
 use training_log::TrainingLogger;
 
 fn main() {
@@ -73,15 +75,52 @@ fn main() {
                 }
                 return;
             }
+            "--sync-server" => {
+                let mut bind = std::env::var("AI_IME_SYNC_BIND")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "127.0.0.1:8082".to_string());
+                let mut token = SyncConfig::from_env().token;
+                let mut i = 2;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--bind" if i + 1 < args.len() => {
+                            bind = args[i + 1].clone();
+                            i += 2;
+                        }
+                        "--token" if i + 1 < args.len() => {
+                            token = Some(args[i + 1].clone());
+                            i += 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if let Err(e) = sync::run_sync_server(&bind, token, storage) {
+                    eprintln!("Sync hub server error: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             _ => {}
         }
     }
 
     diagnostics::start();
     let cfg = LlmConfig::from_env();
-    let profiler = Arc::new(UserProfiler::load_default());
+    let sync_cfg = SyncConfig::from_env();
+    let profiler = Arc::new(UserProfiler::load_default_for_device(
+        sync_cfg.device_id.clone(),
+    ));
     let snippets = Arc::new(PersonalSnippets::load_default());
     let training_log = Arc::new(TrainingLogger::load_default());
+    let sync_url_display = sync_cfg.hub_url.clone();
+    let sync_device_display = sync_cfg.device_id.clone();
+    let sync_handle = SyncHandle::spawn(
+        sync_cfg,
+        Arc::clone(&profiler),
+        Arc::clone(&snippets),
+        Arc::clone(&storage),
+    );
 
     println!("=== MojiWeave Engine (Cross-Platform: Windows TSF / macOS InputMethodKit) ===");
     println!("  IPC Endpoint : {IPC_ENDPOINT}");
@@ -91,6 +130,11 @@ fn main() {
         "  Zenz Endpoint: {}",
         cfg.zenz_url.as_deref().unwrap_or("(disabled)")
     );
+    println!(
+        "  Sync Hub     : {} (device={})",
+        sync_url_display.as_deref().unwrap_or("(disabled)"),
+        sync_device_display
+    );
     println!("  SQLite DB    : {}", storage.path_display());
     println!("  User Profile : {}", profiler.path_display());
     println!("  Snippets     : {}", snippets.path_display());
@@ -99,15 +143,18 @@ fn main() {
 
     let llm = Arc::new(LlmClient::new(cfg));
     let ui = CandidateUiHandle::spawn();
-    let core = Arc::new(EngineCore::new(
-        llm,
-        profiler,
-        snippets,
-        training_log,
-        storage,
-        lexicon::Lexicon::load(),
-        ui,
-    ));
+    let core = Arc::new(
+        EngineCore::new(
+            llm,
+            profiler,
+            snippets,
+            training_log,
+            storage,
+            lexicon::Lexicon::load(),
+            ui,
+        )
+        .with_sync(sync_handle),
+    );
 
     println!("Waiting for IME frontend connections...");
 

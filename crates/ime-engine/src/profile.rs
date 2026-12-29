@@ -16,6 +16,26 @@ pub struct LearnedEntry {
     pub text: String,
     pub count: u32,
     pub updated_epoch_secs: u64,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub device_counts: HashMap<String, u32>,
+}
+
+/// Shareable per-device profile delta exchanged with the sync hub.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncProfileEntry {
+    pub raw: String,
+    pub text: String,
+    pub count: u32,
+    pub updated_epoch_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteProfileEntry {
+    pub device_id: String,
+    pub raw: String,
+    pub text: String,
+    pub count: u32,
+    pub updated_epoch_secs: u64,
 }
 
 impl LearnedEntry {
@@ -47,12 +67,13 @@ struct SessionTracker {
 /// 2. Cancelled conversions followed by manual split commits (e.g. cancel `tameapaka`, then commit `溜め` + `アパカ` -> auto-learns `tameapaka -> 溜めアパカ`)
 pub struct UserProfiler {
     path: PathBuf,
+    device_id: String,
     entries: Mutex<HashMap<String, LearnedEntry>>,
     trackers: Mutex<HashMap<u64, SessionTracker>>,
 }
 
 impl UserProfiler {
-    pub fn load_default() -> Self {
+    pub fn load_default_for_device(device_id: String) -> Self {
         let path = std::env::var("AI_IME_PROFILE_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|_| {
@@ -61,14 +82,22 @@ impl UserProfiler {
                     .and_then(|p| p.parent().map(|d| d.join("user_profile.json")))
                     .unwrap_or_else(|| PathBuf::from("user_profile.json"))
             });
-        Self::load_from(path)
+        Self::load_from_with_device(path, device_id)
     }
 
+    #[cfg(test)]
     pub fn load_from(path: PathBuf) -> Self {
+        Self::load_from_with_device(path, default_device_id())
+    }
+
+    pub fn load_from_with_device(path: PathBuf, device_id: String) -> Self {
         let mut map = HashMap::new();
         if let Ok(content) = std::fs::read_to_string(&path) {
             if let Ok(parsed) = serde_json::from_str::<ProfileFile>(&content) {
-                for e in parsed.entries {
+                for mut e in parsed.entries {
+                    if e.device_counts.is_empty() && e.count > 0 {
+                        e.device_counts.insert(device_id.clone(), e.count);
+                    }
                     let key = make_key(&e.raw, &e.text);
                     map.insert(key, e);
                 }
@@ -76,6 +105,7 @@ impl UserProfiler {
         }
         Self {
             path,
+            device_id,
             entries: Mutex::new(map),
             trackers: Mutex::new(HashMap::new()),
         }
@@ -172,10 +202,105 @@ impl UserProfiler {
                 text: text.to_string(),
                 count: 0,
                 updated_epoch_secs: now_secs,
+                device_counts: HashMap::new(),
             });
-            entry.count = entry.count.saturating_add(delta);
+            let local = entry
+                .device_counts
+                .entry(self.device_id.clone())
+                .or_insert(0);
+            *local = local.saturating_add(delta);
+            entry.count = entry
+                .device_counts
+                .values()
+                .fold(0u32, |acc, &v| acc.saturating_add(v));
             entry.updated_epoch_secs = now_secs;
         }
+    }
+
+    /// Exports local-device shareable entries updated at or after `since_epoch_secs`.
+    pub fn export_local_for_sync(
+        &self,
+        private: &PrivateValues,
+        since_epoch_secs: u64,
+    ) -> Vec<SyncProfileEntry> {
+        let Ok(map) = self.entries.lock() else {
+            return vec![];
+        };
+        map.values()
+            .filter(|e| e.updated_epoch_secs >= since_epoch_secs && e.is_shareable(private))
+            .filter_map(|e| {
+                let local_count = e.device_counts.get(&self.device_id).copied().unwrap_or(0);
+                if local_count == 0 {
+                    return None;
+                }
+                Some(SyncProfileEntry {
+                    raw: e.raw.clone(),
+                    text: e.text.clone(),
+                    count: local_count,
+                    updated_epoch_secs: e.updated_epoch_secs,
+                })
+            })
+            .collect()
+    }
+
+    /// Merges remote device counts using a monotonic G-Counter CRDT so offline edits never conflict.
+    pub fn merge_remote_entries(
+        &self,
+        remote: &[RemoteProfileEntry],
+        private: &PrivateValues,
+    ) -> usize {
+        let mut changed = 0usize;
+        if let Ok(mut map) = self.entries.lock() {
+            for item in remote {
+                if item.device_id.is_empty()
+                    || item.device_id == self.device_id
+                    || item.raw.trim().is_empty()
+                    || item.text.trim().is_empty()
+                    || item.count == 0
+                {
+                    continue;
+                }
+                let raw = item.raw.trim().to_ascii_lowercase();
+                let text = item.text.trim().to_string();
+                let candidate = LearnedEntry {
+                    raw: raw.clone(),
+                    text: text.clone(),
+                    count: item.count,
+                    updated_epoch_secs: item.updated_epoch_secs,
+                    device_counts: HashMap::new(),
+                };
+                if !candidate.is_shareable(private) {
+                    continue;
+                }
+                let key = make_key(&raw, &text);
+                let entry = map.entry(key).or_insert_with(|| LearnedEntry {
+                    raw,
+                    text,
+                    count: 0,
+                    updated_epoch_secs: item.updated_epoch_secs,
+                    device_counts: HashMap::new(),
+                });
+                let slot = entry
+                    .device_counts
+                    .entry(item.device_id.clone())
+                    .or_insert(0);
+                if item.count > *slot {
+                    *slot = item.count;
+                    changed += 1;
+                }
+                if item.updated_epoch_secs > entry.updated_epoch_secs {
+                    entry.updated_epoch_secs = item.updated_epoch_secs;
+                }
+                entry.count = entry
+                    .device_counts
+                    .values()
+                    .fold(0u32, |acc, &v| acc.saturating_add(v));
+            }
+        }
+        if changed > 0 {
+            self.save_best_effort();
+        }
+        changed
     }
 
     /// Returns exact learned candidates for `raw_romaji`, sorted by highest frequency & recency.
@@ -242,6 +367,39 @@ fn make_key(raw: &str, text: &str) -> String {
     format!("{raw}\0{text}")
 }
 
+pub fn default_device_id() -> String {
+    let raw = std::env::var("AI_IME_DEVICE_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("COMPUTERNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("HOSTNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "device".to_string()
+    } else {
+        cleaned
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +421,48 @@ mod tests {
         assert!(profiler
             .format_for_prompt(&PrivateValues::default())
             .contains("tameapaka -> 溜めアパカ"));
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn merges_remote_device_counts_monotonically_without_double_counting() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ai_ime_profile_crdt_test_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        let profiler = UserProfiler::load_from_with_device(tmp.clone(), "mac".to_string());
+        profiler.record_commit(1, "rust", "Rust");
+        profiler.record_commit(1, "rust", "Rust");
+
+        let private = PrivateValues::default();
+        let remote = vec![
+            RemoteProfileEntry {
+                device_id: "windows".to_string(),
+                raw: "rust".to_string(),
+                text: "Rust".to_string(),
+                count: 5,
+                updated_epoch_secs: 200,
+            },
+            // Own device ID is ignored during remote merge
+            RemoteProfileEntry {
+                device_id: "mac".to_string(),
+                raw: "rust".to_string(),
+                text: "Rust".to_string(),
+                count: 99,
+                updated_epoch_secs: 999,
+            },
+        ];
+
+        assert_eq!(profiler.merge_remote_entries(&remote, &private), 1);
+        // Re-applying same or older count is a no-op
+        assert_eq!(profiler.merge_remote_entries(&remote, &private), 0);
+
+        let exported = profiler.export_local_for_sync(&private, 0);
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].count, 2); // local count only, not merged sum
 
         let _ = std::fs::remove_file(&tmp);
     }

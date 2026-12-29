@@ -16,6 +16,7 @@ use crate::romaji::{
 };
 use crate::snippets::PersonalSnippets;
 use crate::storage::StructuredStorage;
+use crate::sync::SyncHandle;
 use crate::training_log::TrainingLogger;
 
 const VK_BACK: u16 = 0x08;
@@ -162,6 +163,7 @@ pub struct EngineCore {
     storage: Arc<StructuredStorage>,
     lexicon: Lexicon,
     ui: CandidateUiHandle,
+    sync: Option<Arc<SyncHandle>>,
 }
 
 impl EngineCore {
@@ -190,7 +192,13 @@ impl EngineCore {
             storage,
             lexicon,
             ui,
+            sync: None,
         }
+    }
+
+    pub fn with_sync(mut self, sync: Option<Arc<SyncHandle>>) -> Self {
+        self.sync = sync;
+        self
     }
 
     fn cache_key(context: &ContextSnapshot, raw: &str) -> ConversionCacheKey {
@@ -240,6 +248,9 @@ impl EngineCore {
                     "alt_candidate",
                 );
             }
+        }
+        if let Some(sync) = &self.sync {
+            sync.notify_activity();
         }
     }
 
