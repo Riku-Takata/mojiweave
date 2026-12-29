@@ -64,6 +64,7 @@ Get-Content logs/diagnostics.jsonl -Tail 30 -Wait
 
 ## 読みと人名の変換
 
+`nn` は後ろに母音や `y` が続いても常に「ん」を確定します（`hannei` →「はんえい」、`konnnichiha` →「こんにちは」）。
 `nya` は「にゃ」、`nnya` は「んや」、`nnnya` は「んにゃ」です。
 `konnyaku` は「こんやく」、`konnnyaku` は「こんにゃく」と入力できます。
 `kanji` のように次が通常の子音なら、n は1つで「ん」になります。
