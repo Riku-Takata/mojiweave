@@ -2,18 +2,49 @@ name: Notify Ops Worker
 
 on:
   issues:
-    types: [opened, reopened]
+    types: [opened, reopened, labeled]
 
 permissions:
   contents: read
 
 jobs:
-  dispatch:
-    if: ${{ github.repository == 'Riku-Takata/mojiweave' }}
+  dispatch-autofix:
+    if: >-
+      github.repository == 'Riku-Takata/mojiweave' &&
+      (
+        ((github.event.action == 'opened' || github.event.action == 'reopened') && github.event.issue.user.login == 'Riku-Takata') ||
+        (github.event.action == 'labeled' && github.event.label.name == 'autofix' && github.actor == 'Riku-Takata')
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Trigger ops worker via repository_dispatch
+      - name: Trigger ops worker via repository_dispatch (approved)
+        env:
+          OPS_DISPATCH_TOKEN: ${{ secrets.OPS_DISPATCH_TOKEN }}
+          OPS_TARGET_REPO: ${{ secrets.OPS_TARGET_REPO }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          TRIGGER_ACTION: ${{ github.event.action }}
+        run: |
+          if [ -z "$OPS_DISPATCH_TOKEN" ] || [ -z "$OPS_TARGET_REPO" ]; then
+            echo "Dispatch secrets not configured; skipping."
+            exit 0
+          fi
+          curl -fsS -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${OPS_DISPATCH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${OPS_TARGET_REPO}/dispatches" \
+            -d "{\"event_type\":\"mojiweave-issue-event\",\"client_payload\":{\"issue_number\":${ISSUE_NUMBER},\"action\":\"${TRIGGER_ACTION}\"}}"
+
+  dispatch-external-alert:
+    if: >-
+      github.repository == 'Riku-Takata/mojiweave' &&
+      github.event.action == 'opened' &&
+      github.event.issue.user.login != 'Riku-Takata'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Notify owner of new external issue (no LLM / no code changes)
         env:
           OPS_DISPATCH_TOKEN: ${{ secrets.OPS_DISPATCH_TOKEN }}
           OPS_TARGET_REPO: ${{ secrets.OPS_TARGET_REPO }}
@@ -28,4 +59,4 @@ jobs:
             -H "Authorization: Bearer ${OPS_DISPATCH_TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/${OPS_TARGET_REPO}/dispatches" \
-            -d "{\"event_type\":\"mojiweave-issue-event\",\"client_payload\":{\"issue_number\":${ISSUE_NUMBER}}}"
+            -d "{\"event_type\":\"mojiweave-external-issue-opened\",\"client_payload\":{\"issue_number\":${ISSUE_NUMBER}}}"
