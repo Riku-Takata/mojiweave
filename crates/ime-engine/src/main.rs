@@ -7,6 +7,7 @@ use protocol::PIPE_NAME as IPC_ENDPOINT;
 use protocol::UNIX_SOCKET_PATH as IPC_ENDPOINT;
 
 mod candidate_ui;
+mod diagnostics;
 mod emoji;
 mod llm;
 mod paths;
@@ -75,6 +76,7 @@ fn main() {
         }
     }
 
+    diagnostics::start();
     let cfg = LlmConfig::from_env();
     let profiler = Arc::new(UserProfiler::load_default());
     let snippets = Arc::new(PersonalSnippets::load_default());
