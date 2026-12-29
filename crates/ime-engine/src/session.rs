@@ -360,7 +360,14 @@ impl EngineCore {
 
     fn is_complete_live_result(kana: &str, converted: &str) -> bool {
         let length = kana.chars().count();
-        !converted.is_empty() && (length < 6 || converted.chars().count() * 3 >= length)
+        if converted.is_empty() || (length >= 6 && converted.chars().count() * 3 < length) {
+            return false;
+        }
+        // A prediction past the typed boundary would overlap the next keystrokes.
+        if Self::is_safe_live_boundary(kana) {
+            return kana.chars().last() == converted.chars().last();
+        }
+        true
     }
 
     fn render_live_display(
@@ -404,9 +411,10 @@ impl EngineCore {
                     if raw.starts_with(&entry.raw_prefix)
                         && Self::is_safe_live_boundary(&prefix_kana)
                     {
-                        let tail_raw = &raw[entry.raw_prefix.len()..];
-                        let tail_preview = smart_live_preview(tail_raw);
-                        return format!("{}{}", entry.converted_prefix, tail_preview);
+                        // Keep the full input's Japanese/English classification for the tail.
+                        if let Some(tail) = preview.strip_prefix(&prefix_kana) {
+                            return format!("{}{}", entry.converted_prefix, tail);
+                        }
                     }
                 }
             }
@@ -465,7 +473,7 @@ impl EngineCore {
             if let Some((converted, _elapsed)) = llm.convert_zenz("live_zenz", &ctx, &kata) {
                 // Truncation guard: reject suspiciously short outputs (< 30% of kana length)
                 // so a truncated live conversion can never hide the tail of a long sentence.
-                if !Self::is_complete_live_result(&kata, &converted) {
+                if !Self::is_complete_live_result(&hira, &converted) {
                     return;
                 }
                 if let Ok(mut map) = cache.lock() {
@@ -1483,6 +1491,38 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn live_display_preserves_continuous_input_after_converted_prefix() {
+        let (_dir, mut core, _server) = offline_core();
+        core.live_convert_enabled = true;
+        let ctx = ContextSnapshot::default();
+        let raw = "kyouha";
+        let predicted = "今日はいい";
+        assert!(!EngineCore::is_complete_live_result("きょうは", predicted));
+        core.conversion_cache.lock().unwrap().insert(
+            EngineCore::cache_key(&ctx, raw),
+            (vec![predicted.into()], vec![]),
+        );
+        assert_eq!(core.render_live_display(1, raw, 1, &ctx), "きょうは");
+
+        core.live_cache.lock().unwrap().insert(
+            1,
+            LiveCacheEntry {
+                raw_prefix: raw.into(),
+                converted_prefix: "今日は".into(),
+                generation: 1,
+            },
+        );
+        assert_eq!(
+            core.render_live_display(1, "kyouhaii", 1, &ctx),
+            "今日はいい"
+        );
+        assert_eq!(
+            core.render_live_display(1, "kyouhaiikt", 1, &ctx),
+            "今日はいいkt"
+        );
     }
 
     #[test]
