@@ -62,19 +62,42 @@ final class AiImeInputController: IMKInputController {
         page = CandidatePage(
             candidates: candidates.compactMap { $0["text"] as? String },
             selected: update["selected_index"] as? Int ?? 0,
-            clauseHeader: clauseHeader
+            clauseHeader: clauseHeader,
+            learned: candidates.map { ($0["learned"] as? Bool) ?? false }
         )
         guard let panel = AiImeAppState.candidatePanel else { return }
         guard !page.rows.isEmpty else {
             panel.hide()
             return
         }
-        panel.show(page: page, caretRect: caretRect(for: textClient)) { [weak self] rowIndex in
-            guard let self, let key = self.page.selectionKey(forRow: rowIndex),
-                  let client = self.client() else { return }
-            // Use the same path as a number key so clicks preserve other clauses and learning.
-            _ = self.sendKey(key, ch: nil, shift: false, textClient: client)
+        panel.show(
+            page: page,
+            caretRect: caretRect(for: textClient),
+            onSelectRow: { [weak self] rowIndex in
+                guard let self, let key = self.page.selectionKey(forRow: rowIndex),
+                      let client = self.client() else { return }
+                // Use the same path as a number key so clicks preserve other clauses and learning.
+                _ = self.sendKey(key, ch: nil, shift: false, textClient: client)
+            },
+            onDeleteRow: { [weak self] rowIndex in
+                guard let self, let globalIdx = self.page.globalIndex(forRow: rowIndex),
+                      let client = self.client() else { return }
+                _ = self.deleteLearnedCandidate(at: globalIdx, textClient: client)
+            }
+        )
+    }
+
+    private func deleteLearnedCandidate(at index: Int, textClient: IMKTextInput) -> Bool {
+        let req: [String: Any] = [
+            "DeleteLearnedCandidate": [
+                "session_id": sessionId,
+                "candidate_index": index
+            ]
+        ]
+        guard let resp = ipc.send(req) else {
+            return false
         }
+        return applyResponse(resp, textClient: textClient)
     }
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
@@ -158,6 +181,10 @@ final class AiImeInputController: IMKInputController {
         guard let resp = ipc.send(req) else {
             return false
         }
+        return applyResponse(resp, textClient: textClient)
+    }
+
+    private func applyResponse(_ resp: [String: Any], textClient: IMKTextInput) -> Bool {
 
         if let update = resp["UpdateComposition"] as? [String: Any],
            let displayText = update["display_text"] as? String {
@@ -225,6 +252,7 @@ final class AiImeInputController: IMKInputController {
         case 49: return (0x20, nil)     // Space
         case 51: return (0x08, nil)     // Backspace
         case 53: return (0x1B, nil)     // Escape
+        case 117: return (0x2E, nil)    // Forward Delete
         case 123: return (0x25, nil)    // Left Arrow
         case 124: return (0x27, nil)    // Right Arrow
         case 125: return (0x28, nil)    // Down Arrow

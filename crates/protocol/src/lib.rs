@@ -52,6 +52,14 @@ pub enum EngineRequest {
     UndoLastCommit {
         session_id: u64,
     },
+    DeleteLearnedCandidate {
+        session_id: u64,
+        candidate_index: usize,
+    },
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Single conversion candidate returned by the engine.
@@ -59,6 +67,10 @@ pub enum EngineRequest {
 pub struct Candidate {
     pub text: String,
     pub label: CandidateKind,
+    /// True when this candidate comes from the user's learned profile (`user_profile.json`)
+    /// and can be removed directly from the candidate popup.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub learned: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +153,7 @@ mod tests {
             candidates: vec![Candidate {
                 text: "😀".into(),
                 label: CandidateKind::AiBest,
+                learned: false,
             }],
             selected_index: 0,
             clause_header: None,

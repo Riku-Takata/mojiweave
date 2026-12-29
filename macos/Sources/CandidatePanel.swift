@@ -41,12 +41,18 @@ final class CandidatePanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    func show(page: CandidatePage, caretRect: NSRect, onSelectRow: @escaping (Int) -> Void) {
+    func show(
+        page: CandidatePage,
+        caretRect: NSRect,
+        onSelectRow: @escaping (Int) -> Void,
+        onDeleteRow: ((Int) -> Void)? = nil
+    ) {
         guard !page.rows.isEmpty else {
             hide()
             return
         }
         listView.onSelectRow = onSelectRow
+        listView.onDeleteRow = onDeleteRow
         let size = listView.update(page: page)
         let origin = Self.panelOrigin(for: size, near: caretRect)
         setFrame(NSRect(origin: origin, size: size), display: true)
@@ -57,6 +63,7 @@ final class CandidatePanel: NSPanel {
 
     func hide() {
         listView.onSelectRow = nil
+        listView.onDeleteRow = nil
         orderOut(nil)
     }
 
@@ -88,9 +95,11 @@ private final class CandidateListView: NSView {
     private let rowFont = NSFont.systemFont(ofSize: 14, weight: .regular)
     private let badgeFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
     private let headerFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+    private let deleteFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
 
     private var page = CandidatePage()
     var onSelectRow: ((Int) -> Void)?
+    var onDeleteRow: ((Int) -> Void)?
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -99,6 +108,9 @@ private final class CandidateListView: NSView {
         var parts: [String] = []
         if let clause = page.clauseHeader, !clause.isEmpty {
             parts.append(clause)
+        }
+        if page.isLearnedRow(page.selectedRow) {
+            parts.append("Shift+⌫ 学習削除")
         }
         if page.pageCount > 1 {
             parts.append("\(page.pageNumber)/\(page.pageCount)")
@@ -113,9 +125,10 @@ private final class CandidateListView: NSView {
         let headerAttrs: [NSAttributedString.Key: Any] = [.font: headerFont]
 
         var contentWidth = minWidth - padX * 2
-        for text in page.rows {
+        for (index, text) in page.rows.enumerated() {
             let textWidth = (text as NSString).size(withAttributes: rowAttrs).width
-            contentWidth = max(contentWidth, badgeWidth + textWidth + 20)
+            let trailing: CGFloat = page.isLearnedRow(index) ? CandidatePage.deleteButtonSize + 10 : 0
+            contentWidth = max(contentWidth, badgeWidth + textWidth + 20 + trailing)
         }
         if let header {
             let hw = (header as NSString).size(withAttributes: headerAttrs).width
@@ -155,6 +168,7 @@ private final class CandidateListView: NSView {
         for (index, text) in page.rows.enumerated() {
             let rowRect = NSRect(x: padX, y: y, width: bounds.width - padX * 2, height: rowHeight)
             let isSelected = (index == page.selectedRow)
+            let isLearned = page.isLearnedRow(index)
 
             if isSelected {
                 NSColor.controlAccentColor.setFill()
@@ -178,14 +192,32 @@ private final class CandidateListView: NSView {
                 .foregroundColor: isSelected ? NSColor.white : NSColor.labelColor,
                 .paragraphStyle: para
             ]
+            let trailingReserve: CGFloat = isLearned ? CandidatePage.deleteButtonSize + 10 : 0
             let textHeight = (text as NSString).size(withAttributes: textAttrs).height
             let textRect = NSRect(
                 x: rowRect.minX + badgeWidth + 6,
                 y: rowRect.minY + floor((rowHeight - textHeight) / 2),
-                width: rowRect.width - badgeWidth - 14,
+                width: max(0, rowRect.width - badgeWidth - 14 - trailingReserve),
                 height: textHeight + 2
             )
             (text as NSString).draw(in: textRect, withAttributes: textAttrs)
+
+            if isLearned {
+                let btnRect = CandidatePage.deleteButtonRect(in: rowRect)
+                let glyphAttrs: [NSAttributedString.Key: Any] = [
+                    .font: deleteFont,
+                    .foregroundColor: isSelected
+                        ? NSColor.white.withAlphaComponent(0.85)
+                        : NSColor.tertiaryLabelColor
+                ]
+                let glyph = "×" as NSString
+                let glyphSize = glyph.size(withAttributes: glyphAttrs)
+                let glyphOrigin = NSPoint(
+                    x: btnRect.minX + floor((btnRect.width - glyphSize.width) / 2),
+                    y: btnRect.minY + floor((btnRect.height - glyphSize.height) / 2)
+                )
+                glyph.draw(at: glyphOrigin, withAttributes: glyphAttrs)
+            }
 
             y += rowHeight
         }
@@ -197,7 +229,12 @@ private final class CandidateListView: NSView {
         let relY = point.y - padY - headerBlock
         guard relY >= 0 else { return }
         let index = Int(relY / rowHeight)
-        if page.rows.indices.contains(index) {
+        guard page.rows.indices.contains(index) else { return }
+        let rowY = padY + headerBlock + CGFloat(index) * rowHeight
+        let rowRect = NSRect(x: padX, y: rowY, width: bounds.width - padX * 2, height: rowHeight)
+        if page.isLearnedRow(index), CandidatePage.deleteButtonRect(in: rowRect).contains(point) {
+            onDeleteRow?(index)
+        } else {
             onSelectRow?(index)
         }
     }

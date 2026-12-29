@@ -192,6 +192,7 @@ impl StructuredStorage {
                 text               TEXT NOT NULL,
                 count              INTEGER NOT NULL,
                 updated_epoch_secs INTEGER NOT NULL,
+                deleted_epoch_secs INTEGER NOT NULL DEFAULT 0,
                 server_ts          INTEGER NOT NULL,
                 PRIMARY KEY (device_id, raw_romaji, text)
             );
@@ -211,6 +212,11 @@ impl StructuredStorage {
             );
             ",
         )?;
+        // Safe schema migration for existing hub DBs created before tombstone support.
+        let _ = conn.execute(
+            "ALTER TABLE remote_profile_entries ADD COLUMN deleted_epoch_secs INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self {
             path,
             conn: Mutex::new(conn),
@@ -599,15 +605,17 @@ impl StructuredStorage {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO remote_profile_entries
-                    (device_id, raw_romaji, text, count, updated_epoch_secs, server_ts)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    (device_id, raw_romaji, text, count, updated_epoch_secs, deleted_epoch_secs, server_ts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(device_id, raw_romaji, text)
                  DO UPDATE SET
                     count = MAX(remote_profile_entries.count, excluded.count),
                     updated_epoch_secs = MAX(remote_profile_entries.updated_epoch_secs, excluded.updated_epoch_secs),
+                    deleted_epoch_secs = MAX(remote_profile_entries.deleted_epoch_secs, excluded.deleted_epoch_secs),
                     server_ts = CASE
                         WHEN excluded.count > remote_profile_entries.count
                           OR excluded.updated_epoch_secs > remote_profile_entries.updated_epoch_secs
+                          OR excluded.deleted_epoch_secs > remote_profile_entries.deleted_epoch_secs
                         THEN excluded.server_ts
                         ELSE remote_profile_entries.server_ts
                     END",
@@ -615,7 +623,8 @@ impl StructuredStorage {
             for e in entries {
                 let raw = e.raw.trim().to_ascii_lowercase();
                 let text = e.text.trim();
-                if raw.is_empty() || text.is_empty() || e.count == 0 {
+                if raw.is_empty() || text.is_empty() || (e.count == 0 && e.deleted_epoch_secs == 0)
+                {
                     continue;
                 }
                 stmt.execute(params![
@@ -624,6 +633,7 @@ impl StructuredStorage {
                     text,
                     e.count as i64,
                     e.updated_epoch_secs as i64,
+                    e.deleted_epoch_secs as i64,
                     now as i64,
                 ])?;
             }
@@ -641,7 +651,7 @@ impl StructuredStorage {
         let now = epoch_secs().max(1) as u64;
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT device_id, raw_romaji, text, count, updated_epoch_secs
+            "SELECT device_id, raw_romaji, text, count, updated_epoch_secs, deleted_epoch_secs
              FROM remote_profile_entries
              WHERE device_id != ?1 AND server_ts >= ?2
              ORDER BY server_ts ASC",
@@ -653,6 +663,7 @@ impl StructuredStorage {
                 text: r.get(2)?,
                 count: r.get::<_, i64>(3)?.max(0) as u32,
                 updated_epoch_secs: r.get::<_, i64>(4)?.max(0) as u64,
+                deleted_epoch_secs: r.get::<_, i64>(5)?.max(0) as u64,
             })
         })?;
         let mut out = Vec::new();
@@ -811,6 +822,30 @@ mod tests {
         let dpo_content = std::fs::read_to_string(&dpo_path).unwrap();
         assert!(dpo_content.contains("\"chosen\":\"修正する\""));
         assert!(dpo_content.contains("\"rejected\":\"守勢する\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hub_profile_sync_propagates_tombstones() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai_ime_sql_tombstone_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = StructuredStorage::open_at(dir.join("hub.db")).unwrap();
+
+        let entry = SyncProfileEntry {
+            raw: "yamada".to_string(),
+            text: "誤学習".to_string(),
+            count: 1,
+            updated_epoch_secs: 100,
+            deleted_epoch_secs: 200,
+        };
+        storage.hub_upsert_profile_entries("mac", &[entry]).unwrap();
+        let (_ts, fetched) = storage.hub_fetch_profile_entries("windows", 0).unwrap();
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].deleted_epoch_secs, 200);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
