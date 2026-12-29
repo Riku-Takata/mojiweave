@@ -2,12 +2,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use protocol::CaretRect;
-use windows::core::{implement, Interface, Result, VARIANT};
+use windows::core::{implement, Interface, IUnknown, Result, VARIANT};
 use windows::Win32::Foundation::{BOOL, RECT};
 use windows::Win32::UI::TextServices::{
     GUID_PROP_ATTRIBUTE, ITfComposition, ITfCompositionSink, ITfContext, ITfContextComposition,
     ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection, TF_AE_NONE, TF_ANCHOR_END,
-    TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
+    TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_ES_ASYNC, TF_ES_READWRITE, TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
 };
 
 pub enum EditAction {
@@ -19,6 +19,7 @@ pub enum EditAction {
     },
     Commit(String),
     CommitAndStart {
+        client_id: u32,
         commit_text: String,
         next_display_text: String,
         input_atom: u32,
@@ -29,6 +30,24 @@ pub enum EditAction {
         input_atom: u32,
     },
     Cancel,
+}
+
+fn current_composition(
+    slot: &RefCell<Option<ITfComposition>>,
+    context: &ITfContext,
+) -> Option<ITfComposition> {
+    let comp = slot.borrow().clone()?;
+    let owner = unsafe { comp.GetRange().and_then(|range| range.GetContext()) };
+    if let Ok(owner) = owner {
+        if matches!(
+            (owner.cast::<IUnknown>(), context.cast::<IUnknown>()),
+            (Ok(left), Ok(right)) if left == right
+        ) {
+            return Some(comp);
+        }
+    }
+    slot.borrow_mut().take();
+    None
 }
 
 #[implement(ITfEditSession)]
@@ -55,8 +74,8 @@ impl CompositionEditSession {
     }
 
     fn ensure_composition(&self, ec: u32) -> Result<ITfComposition> {
-        if let Some(comp) = self.composition_slot.borrow().as_ref() {
-            return Ok(comp.clone());
+        if let Some(comp) = current_composition(&self.composition_slot, &self.context) {
+            return Ok(comp);
         }
 
         let insert_at_sel: ITfInsertAtSelection = self.context.cast()?;
@@ -149,26 +168,38 @@ impl ITfEditSession_Impl for CompositionEditSession_Impl {
             EditAction::Commit(text) => {
                 let comp = self.ensure_composition(ec)?;
                 self.set_text_and_move_caret(ec, &comp, text)?;
-                unsafe {
-                    comp.EndComposition(ec)?;
-                }
-                *self.composition_slot.borrow_mut() = None;
+                self.composition_slot.borrow_mut().take();
+                unsafe { comp.EndComposition(ec)? };
             }
             EditAction::CommitAndStart {
+                client_id,
                 commit_text,
                 next_display_text,
                 input_atom,
             } => {
                 let comp = self.ensure_composition(ec)?;
                 self.set_text_and_move_caret(ec, &comp, commit_text)?;
-                unsafe {
-                    comp.EndComposition(ec)?;
-                }
-                *self.composition_slot.borrow_mut() = None;
+                self.composition_slot.borrow_mut().take();
+                unsafe { comp.EndComposition(ec)? };
 
-                let next_comp = self.ensure_composition(ec)?;
-                self.set_text_and_move_caret(ec, &next_comp, next_display_text)?;
-                self.apply_display_attributes(ec, &next_comp, None, *input_atom, 0);
+                // Let the host flush the commit before starting the next composition.
+                let next: ITfEditSession = CompositionEditSession::new(
+                    self.context.clone(),
+                    self.composition_slot.clone(),
+                    self.sink.clone(),
+                    EditAction::UpdateComposition {
+                        text: next_display_text.clone(),
+                        active_clause_utf16: None,
+                        input_atom: *input_atom,
+                        target_atom: 0,
+                    },
+                )
+                .into();
+                unsafe {
+                    self.context
+                        .RequestEditSession(*client_id, &next, TF_ES_ASYNC | TF_ES_READWRITE)?
+                        .ok()?;
+                }
             }
             EditAction::UndoCommit {
                 delete_utf16_len,
@@ -209,7 +240,8 @@ impl ITfEditSession_Impl for CompositionEditSession_Impl {
                 self.apply_display_attributes(ec, &comp, None, *input_atom, 0);
             }
             EditAction::Cancel => {
-                if let Some(comp) = self.composition_slot.borrow_mut().take() {
+                let comp = self.composition_slot.borrow_mut().take();
+                if let Some(comp) = comp {
                     let _ = self.set_text_and_move_caret(ec, &comp, "");
                     unsafe {
                         let _ = comp.EndComposition(ec);
@@ -252,7 +284,7 @@ impl ReadContextEditSession {
 
 impl ITfEditSession_Impl for ReadContextEditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
-        let base_range = if let Some(comp) = self.composition_slot.borrow().as_ref() {
+        let base_range = if let Some(comp) = current_composition(&self.composition_slot, &self.context) {
             unsafe { comp.GetRange()?.Clone()? }
         } else {
             let mut sel = [TF_SELECTION::default()];
