@@ -233,6 +233,15 @@ tailscale serve --bg --https=8082 http://127.0.0.1:8082
 
 ---
 
+## 不具合報告（GitHub Issues）
+
+動作エラーや不具合を見つけた場合は、[GitHub Issues](https://github.com/Riku-Takata/mojiweave/issues) からご報告ください。
+
+- **AI エージェント経由で報告する場合（推奨）**: リポジトリ直下の [AGENTS.md](AGENTS.md) に手順をまとめてあります。お使いのエージェントに「このエラーを `AGENTS.md` に従って Issue 報告して」と伝えるだけで、個人情報を自動除外した診断サマリー（`ime-engine --report`）付きで起票できます。
+- **手動で報告する場合**: `ime-engine --report` の出力を Issue フォームに貼り付けてください（ホスト名・トークン・打鍵履歴は自動マスクされます）。
+
+---
+
 ## ライセンス・謝辞
 
 - 本プロジェクトのソースコードは [MIT License](LICENSE) の下で公開しています。

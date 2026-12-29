@@ -1,0 +1,40 @@
+name: Bug Report / 不具合報告
+description: 動作エラー・UI不具合・変換の問題を報告します（AIエージェント経由の起票も歓迎）
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **AIエージェント（Codex / Claude Code / Antigravity 等）をお使いの方へ**
+        > このリポジトリ直下の `AGENTS.md` に自動報告手順を記載しています。エージェントに「このエラーを `AGENTS.md` に従って Issue 報告して」と伝えるだけで、プライバシーをマスクした診断情報付きで起票できます。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 現象と再現手順
+      description: 何が起きたか・どう再現できるかを簡潔に書いてください（個人情報や打鍵本文は伏せてください）。
+      placeholder: |
+        1. ...
+        2. ...
+        期待動作: ...
+        実際の動作: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 診断出力（`ime-engine --report`）
+      description: |
+        以下のコマンド出力をそのまま貼り付けてください（ホスト名・トークン・打鍵履歴は自動で除外されます）：
+        - macOS: `"$HOME/Library/Application Support/MojiWeave/ime-engine" --report`
+        - Windows: `.\target\release\ime-engine.exe --report`
+      render: markdown
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: プライバシー確認
+      options:
+        - label: 個人情報・打鍵履歴・Tailscale ホスト名・トークン等が含まれていないことを確認しました
+          required: true

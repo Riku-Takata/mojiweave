@@ -134,6 +134,132 @@ impl Drop for Request {
     }
 }
 
+fn classify_endpoint(url: &str) -> &'static str {
+    let lower = url.trim().to_ascii_lowercase();
+    let is_local = lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("https://localhost");
+    if is_local {
+        "local"
+    } else if lower.starts_with("https://") {
+        "remote-https"
+    } else if lower.starts_with("http://") {
+        "remote-http"
+    } else {
+        "custom"
+    }
+}
+
+/// Builds a privacy-safe Markdown diagnostic summary for GitHub Issues.
+/// Never includes hostnames, IPs, tokens, API keys, user profiles, snippets, or typed text.
+pub fn build_issue_report(
+    root_dir: &Path,
+    llm_cfg: &crate::llm::LlmConfig,
+    sync_cfg: &crate::sync::SyncConfig,
+) -> String {
+    let mut out = String::new();
+    out.push_str("### Environment\n");
+    out.push_str(&format!(
+        "- MojiWeave: `ime-engine {}`\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    out.push_str(&format!(
+        "- OS / Arch: `{}` / `{}`\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    out.push_str(&format!(
+        "- LLM: `{}` (endpoint=`{}`, timeout=`{}ms`, api_key=`{}`)\n",
+        llm_cfg.model,
+        classify_endpoint(&llm_cfg.endpoint_url),
+        llm_cfg.timeout_ms,
+        if llm_cfg.api_key.is_some() {
+            "set"
+        } else {
+            "none"
+        }
+    ));
+    let zenz_state = llm_cfg
+        .zenz_url
+        .as_deref()
+        .map(|u| format!("enabled ({})", classify_endpoint(u)))
+        .unwrap_or_else(|| "disabled".to_string());
+    out.push_str(&format!("- Zenz: `{zenz_state}`\n"));
+
+    let sync_state = sync_cfg
+        .hub_url
+        .as_deref()
+        .map(|u| {
+            format!(
+                "enabled ({}, token={})",
+                classify_endpoint(u),
+                if sync_cfg.token.is_some() {
+                    "set"
+                } else {
+                    "none"
+                }
+            )
+        })
+        .unwrap_or_else(|| "disabled".to_string());
+    out.push_str(&format!("- Sync Hub: `{sync_state}`\n"));
+
+    let data_dir = root_dir.join("data");
+    let present = |name: &str| {
+        if data_dir.join(name).is_file() {
+            "present"
+        } else {
+            "missing"
+        }
+    };
+    out.push_str(&format!(
+        "- Dictionaries: lexicon=`{}`, emoticon=`{}`, emoji=`{}`\n",
+        present("lexicon.tsv"),
+        present("emoticon.tsv"),
+        present("emoji_data.tsv")
+    ));
+
+    #[cfg(unix)]
+    {
+        let sock_state = if Path::new(protocol::UNIX_SOCKET_PATH).exists() {
+            "present"
+        } else {
+            "missing"
+        };
+        out.push_str(&format!("- IPC Socket: `{sock_state}`\n"));
+    }
+
+    let logs_dir = root_dir.join("logs");
+    let diag_enabled = logs_dir.join("diagnostics.enabled").is_file();
+    out.push_str(&format!(
+        "- Opt-in Diagnostics: `{}`\n",
+        if diag_enabled { "enabled" } else { "disabled" }
+    ));
+
+    if let Ok(content) = fs::read_to_string(logs_dir.join("diagnostics.jsonl")) {
+        let tail: Vec<&str> = content
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .rev()
+            .take(15)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if !tail.is_empty() {
+            out.push_str("\n### Recent Diagnostics (`diagnostics.jsonl`)\n```json\n");
+            for line in tail {
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str("```\n");
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,5 +294,31 @@ mod tests {
                 json!({"n":n})
             );
         }
+    }
+    #[test]
+    fn issue_report_redacts_hostnames_and_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let llm_cfg = crate::llm::LlmConfig {
+            endpoint_url: "https://secret-host.tail1234.ts.net:11434/api/chat".to_string(),
+            model: "gemma4:12b".to_string(),
+            zenz_url: Some("https://secret-host.tail1234.ts.net:8081/v1/completions".to_string()),
+            api_key: Some("super-secret-api-key".to_string()),
+            timeout_ms: 8000,
+        };
+        let sync_cfg = crate::sync::SyncConfig {
+            hub_url: Some("https://secret-host.tail1234.ts.net:8082".to_string()),
+            token: Some("super-secret-sync-token".to_string()),
+            device_id: "my-private-mac".to_string(),
+            interval_secs: 60,
+        };
+
+        let report = build_issue_report(dir.path(), &llm_cfg, &sync_cfg);
+        assert!(report.contains("gemma4:12b"));
+        assert!(report.contains("remote-https"));
+        assert!(!report.contains("secret-host"));
+        assert!(!report.contains("tail1234"));
+        assert!(!report.contains("super-secret-api-key"));
+        assert!(!report.contains("super-secret-sync-token"));
+        assert!(!report.contains("my-private-mac"));
     }
 }
