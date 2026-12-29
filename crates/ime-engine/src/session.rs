@@ -37,6 +37,18 @@ struct ClauseState {
     fetched_alts: bool,
 }
 
+fn split_punctuation(text: &str) -> (&str, &str) {
+    let body = text.trim_end_matches(['!', '?', '！', '？']);
+    text.split_at(body.len())
+}
+
+fn restore_punctuation(text: &str, suffix: &str) -> String {
+    if suffix.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+    format!("{}{suffix}", split_punctuation(text).0)
+}
+
 impl ClauseState {
     fn new(initial: Candidate) -> Self {
         Self {
@@ -277,6 +289,10 @@ impl EngineCore {
         if !self.snippets.lookup(raw, &hira).is_empty() {
             return;
         }
+        let (body, _) = split_punctuation(raw);
+        if body.is_empty() {
+            return;
+        }
         let key = Self::cache_key(context, raw);
         if let Ok(cache) = self.conversion_cache.lock() {
             if cache.contains_key(&key) {
@@ -316,9 +332,15 @@ impl EngineCore {
             }
             private.clear_sensitive_fields(&mut ctx_owned);
             let profile_snippet = profiler.format_for_prompt(&private);
-            if let Ok((res, elapsed)) =
-                llm.convert_segmented("prefetch", &ctx_owned, &raw_owned, &hira, &profile_snippet)
-            {
+            let (reading, suffix) = split_punctuation(&hira);
+            if let Ok((mut res, elapsed)) = llm.convert_segmented(
+                "prefetch",
+                &ctx_owned,
+                split_punctuation(&raw_owned).0,
+                reading,
+                &profile_snippet,
+            ) {
+                Self::restore_model_suffix(&mut res.clauses, &mut res.extra_candidates, suffix);
                 if !res.clauses.is_empty() {
                     println!(
                         "[PREFETCH ready] raw=\"{raw_owned}\" -> {:?} ({} ms)",
@@ -351,7 +373,20 @@ impl EngineCore {
         };
         if matches!(
             last,
-            '。' | '、' | 'は' | 'が' | 'を' | 'に' | 'で' | 'の' | 'と' | 'も' | 'へ'
+            '!' | '?'
+                | '！'
+                | '？'
+                | '。'
+                | '、'
+                | 'は'
+                | 'が'
+                | 'を'
+                | 'に'
+                | 'で'
+                | 'の'
+                | 'と'
+                | 'も'
+                | 'へ'
         ) {
             return true;
         }
@@ -362,6 +397,10 @@ impl EngineCore {
         let length = kana.chars().count();
         if converted.is_empty() || (length >= 6 && converted.chars().count() * 3 < length) {
             return false;
+        }
+        let (_, suffix) = split_punctuation(kana);
+        if !suffix.is_empty() {
+            return split_punctuation(converted).1 == suffix;
         }
         // A prediction past the typed boundary would overlap the next keystrokes.
         if Self::is_safe_live_boundary(kana) {
@@ -447,7 +486,7 @@ impl EngineCore {
         {
             return;
         }
-        let kata = hiragana_to_katakana(&hira);
+        let kata = hiragana_to_katakana(split_punctuation(&hira).0);
         if kata.is_empty() || kata.chars().any(|c| c.is_ascii_alphabetic()) {
             return;
         }
@@ -471,6 +510,7 @@ impl EngineCore {
         };
         std::thread::spawn(move || {
             if let Some((converted, _elapsed)) = llm.convert_zenz("live_zenz", &ctx, &kata) {
+                let converted = restore_punctuation(&converted, split_punctuation(&hira).1);
                 // Truncation guard: reject suspiciously short outputs (< 30% of kana length)
                 // so a truncated live conversion can never hide the tail of a long sentence.
                 if !Self::is_complete_live_result(&hira, &converted) {
@@ -684,14 +724,17 @@ impl EngineCore {
                 after,
                 full_kana,
             } => {
-                let lex_match = self.lexicon.clause_alternatives(&target, &full_kana);
+                let (target, suffix) = split_punctuation(&target);
+                let lex_match = self
+                    .lexicon
+                    .clause_alternatives(target, split_punctuation(&full_kana).0);
                 let reading_hint = lex_match.as_ref().map(|(r, _)| r.as_str());
                 let profile_snippet = self
                     .profiler
                     .format_for_prompt(&self.snippets.private_values());
                 let alts = match self.llm.convert_clause_alternatives(
                     &before,
-                    &target,
+                    target,
                     &after,
                     reading_hint,
                     &profile_snippet,
@@ -714,11 +757,15 @@ impl EngineCore {
                 let st = map.entry(session_id).or_default();
                 if let Some(clause) = st.clauses.get_mut(active_idx) {
                     for alt in alts {
-                        clause.push_unique(alt, CandidateKind::AiBest);
+                        clause
+                            .push_unique(restore_punctuation(&alt, suffix), CandidateKind::AiBest);
                     }
                     if let Some((_, lex_alts)) = lex_match {
                         for alt in lex_alts.into_iter().take(3 * MAX_VISIBLE_ROWS) {
-                            clause.push_unique(alt, CandidateKind::Kanji);
+                            clause.push_unique(
+                                restore_punctuation(&alt, suffix),
+                                CandidateKind::Kanji,
+                            );
                         }
                     }
                     clause.fetched_alts = true;
@@ -1169,6 +1216,24 @@ impl EngineCore {
         vec![clause(names)]
     }
 
+    fn restore_model_suffix(clauses: &mut Vec<String>, extras: &mut [String], suffix: &str) {
+        if suffix.is_empty() {
+            return;
+        }
+        while clauses
+            .last()
+            .is_some_and(|text| split_punctuation(text).0.is_empty())
+        {
+            clauses.pop();
+        }
+        if let Some(last) = clauses.last_mut() {
+            *last = restore_punctuation(last, suffix);
+        }
+        for extra in extras {
+            *extra = restore_punctuation(extra, suffix);
+        }
+    }
+
     fn build_initial_clauses(
         &self,
         context: &ContextSnapshot,
@@ -1206,6 +1271,31 @@ impl EngineCore {
             clause.fetched_alts = true;
             return vec![clause];
         }
+        let (body, _) = split_punctuation(raw);
+        let (reading, suffix) = split_punctuation(&hira);
+        if body.is_empty() {
+            let mut clause = ClauseState::new(Candidate {
+                text: hira.clone(),
+                label: CandidateKind::Hiragana,
+                learned: false,
+            });
+            clause.push_unique(
+                hira.replace('！', "!").replace('？', "?"),
+                CandidateKind::RawAscii,
+            );
+            let emojis: &[&str] = match hira.as_str() {
+                "！" => &["❗", "❕"],
+                "！！" => &["‼️"],
+                "？" => &["❓", "❔"],
+                "！？" => &["⁉️"],
+                _ => &[],
+            };
+            for emoji in emojis {
+                clause.push_unique(emoji.to_string(), CandidateKind::Kanji);
+            }
+            clause.fetched_alts = true;
+            return vec![clause];
+        }
         if names_only {
             return self.name_clauses(&hira);
         }
@@ -1228,12 +1318,18 @@ impl EngineCore {
             let run_zenz = !kata.chars().any(|c| c.is_ascii_alphabetic());
             let (llm_res, zenz_res) = std::thread::scope(|s| {
                 let llm_handle = s.spawn(|| {
-                    self.llm
-                        .convert_segmented("segmented", context, raw, &hira, &profile_snippet)
+                    self.llm.convert_segmented(
+                        "segmented",
+                        context,
+                        body,
+                        reading,
+                        &profile_snippet,
+                    )
                 });
                 let zenz_handle = s.spawn(|| {
                     if run_zenz {
-                        self.llm.convert_zenz("zenz", context, &kata)
+                        self.llm
+                            .convert_zenz("zenz", context, split_punctuation(&kata).0)
                     } else {
                         None
                     }
@@ -1247,7 +1343,8 @@ impl EngineCore {
             });
 
             let (segments, extra_candidates) = match llm_res {
-                Ok((res, elapsed)) if !res.clauses.is_empty() => {
+                Ok((mut res, elapsed)) if !res.clauses.is_empty() => {
+                    Self::restore_model_suffix(&mut res.clauses, &mut res.extra_candidates, suffix);
                     println!(
                         "[LLM] raw=\"{raw}\" -> clauses={:?} extra={:?} ({} ms)",
                         res.clauses,
@@ -1278,14 +1375,18 @@ impl EngineCore {
                     elapsed.as_millis()
                 );
             }
-            (segments, extra_candidates, zenz_res)
+            (
+                segments,
+                extra_candidates,
+                zenz_res.map(|(text, elapsed)| (restore_punctuation(&text, suffix), elapsed)),
+            )
         };
 
         // If the raw input is a canonical tech/research acronym (e.g. "ime" -> "IME", "vram" -> "VRAM"),
         // put it at the very top immediately so it is never mangled.
-        if let Some(canon) = canonical_acronym(raw) {
+        if let Some(canon) = canonical_acronym(body) {
             let mut clause = ClauseState::new(Candidate {
-                text: canon.to_string(),
+                text: format!("{canon}{suffix}"),
                 label: CandidateKind::AiBest,
                 learned: false,
             });
@@ -1451,6 +1552,65 @@ mod tests {
             alt: false,
             context: ContextSnapshot::default(),
         })
+    }
+
+    #[test]
+    fn punctuation_conversion_is_local_and_commits_before_next_symbol() {
+        let (_dir, core, server) = offline_core();
+        for (raw, wide, emoji) in [
+            ("!", "！", "❗"),
+            ("!!", "！！", "‼️"),
+            ("?", "？", "❓"),
+            ("!?", "！？", "⁉️"),
+        ] {
+            send_str(&core, 1, raw);
+            assert_eq!(display(send_vk(&core, 1, VK_SPACE)), wide);
+            let response = core.handle(EngineRequest::KeyDown {
+                session_id: 1,
+                vkey: 0x31,
+                ch: Some('!'),
+                shift: true,
+                ctrl: false,
+                alt: false,
+                context: ContextSnapshot::default(),
+            });
+            assert!(
+                matches!(response, EngineResponse::CommitAndStart { commit_text, next_display_text }
+                if commit_text == wide && next_display_text == "！")
+            );
+            send_vk(&core, 1, VK_RETURN);
+            let clauses = core.build_initial_clauses(&ContextSnapshot::default(), wide, false);
+            assert_eq!(clauses[0].candidates[1].text, raw);
+            assert_eq!(clauses[0].candidates[2].text, emoji);
+        }
+        assert!(server.try_recv().unwrap().is_none());
+    }
+
+    #[test]
+    fn model_results_preserve_exact_trailing_punctuation() {
+        for (raw, suffix) in [
+            ("arigatou!", "！"),
+            ("sugoi!!", "！！"),
+            ("OK!", "！"),
+            ("test!?", "！？"),
+        ] {
+            let kana = romaji_to_hiragana(raw);
+            assert_eq!(split_punctuation(&kana).1, suffix);
+            let mut clauses = vec!["前".into(), "後?".into(), "！".into()];
+            let mut extras = vec!["候補".into()];
+            EngineCore::restore_model_suffix(&mut clauses, &mut extras, suffix);
+            assert_eq!(clauses.concat(), format!("前後{suffix}"));
+            assert_eq!(extras[0], format!("候補{suffix}"));
+            assert!(EngineCore::is_complete_live_result(
+                &kana,
+                &clauses.concat()
+            ));
+            assert!(!EngineCore::is_complete_live_result(&kana, "前後"));
+            assert!(!EngineCore::is_complete_live_result(
+                &kana,
+                &format!("前後！{suffix}")
+            ));
+        }
     }
 
     #[test]
