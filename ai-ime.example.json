@@ -1,0 +1,6 @@
+{
+  "llm_url": "http://127.0.0.1:11434/api/chat",
+  "llm_model": "gemma4:12b",
+  "zenz_url": "http://127.0.0.1:8081/v1/completions",
+  "timeout_ms": 8000
+}

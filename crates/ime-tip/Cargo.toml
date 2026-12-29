@@ -1,0 +1,14 @@
+[package]
+name = "ime-tip"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "ai_ime_tip"
+crate-type = ["cdylib"]
+
+[dependencies]
+protocol = { path = "../protocol" }
+serde_json.workspace = true
+windows.workspace = true
+windows-core.workspace = true

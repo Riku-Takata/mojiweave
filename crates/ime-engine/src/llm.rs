@@ -1,0 +1,498 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use protocol::ContextSnapshot;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::paths::app_root_dir;
+
+#[derive(Debug, Default, Deserialize)]
+struct LocalConfigFile {
+    llm_url: Option<String>,
+    llm_model: Option<String>,
+    zenz_url: Option<String>,
+    api_key: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LlmConfig {
+    pub endpoint_url: String,
+    pub model: String,
+    pub zenz_url: Option<String>,
+    pub api_key: Option<String>,
+    pub timeout_ms: u64,
+}
+
+impl LlmConfig {
+    pub fn from_env() -> Self {
+        let local_path = app_root_dir().join("ai-ime.local.json");
+        let file_cfg: LocalConfigFile = std::fs::read_to_string(&local_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let zenz_url = match std::env::var("AI_IME_ZENZ_URL") {
+            Ok(v) if v.trim().is_empty() || v.eq_ignore_ascii_case("off") => None,
+            Ok(v) => Some(v),
+            Err(_) => file_cfg
+                .zenz_url
+                .filter(|v| !v.trim().is_empty() && !v.eq_ignore_ascii_case("off")),
+        };
+
+        let endpoint_url = std::env::var("AI_IME_LLM_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or(file_cfg.llm_url)
+            .unwrap_or_else(|| "http://127.0.0.1:11434/api/chat".to_string());
+
+        let model = std::env::var("AI_IME_LLM_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or(file_cfg.llm_model)
+            .unwrap_or_else(|| "gemma4:12b".to_string());
+
+        let api_key = std::env::var("AI_IME_LLM_API_KEY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or(file_cfg.api_key)
+            .filter(|s| !s.is_empty());
+
+        let timeout_ms = std::env::var("AI_IME_LLM_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .or(file_cfg.timeout_ms)
+            .unwrap_or(8000);
+
+        Self {
+            endpoint_url,
+            model,
+            zenz_url,
+            api_key,
+            timeout_ms,
+        }
+    }
+}
+
+pub struct LlmClient {
+    config: LlmConfig,
+    agent: ureq::Agent,
+    last_warm_at: Mutex<Option<Instant>>,
+    preloading: AtomicBool,
+}
+
+#[derive(Serialize)]
+struct ChatMessage<'a> {
+    role: &'a str,
+    content: &'a str,
+}
+
+#[derive(Deserialize)]
+struct OpenAiChatResponse {
+    choices: Vec<OpenAiChoice>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiChoice {
+    message: MessageContent,
+}
+
+#[derive(Deserialize)]
+struct CompletionResponse {
+    choices: Vec<CompletionChoice>,
+}
+
+#[derive(Deserialize)]
+struct CompletionChoice {
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct OllamaChatResponse {
+    message: MessageContent,
+}
+
+#[derive(Deserialize)]
+struct MessageContent {
+    content: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConversionResult {
+    /// Best conversion segmented by clauses (e.g. `["Rustで", "IMEを", "作る"]` or `["修正する"]`).
+    pub clauses: Vec<String>,
+    /// Optional extra full-candidate alternatives (especially useful for single-word homophones).
+    pub extra_candidates: Vec<String>,
+}
+
+/// Compact 2-line system prompt for `llama-server`:
+/// - Line 1: Best conversion segmented by `|` (for multi-clause sentences) or unsegmented (English/single word)
+/// - Line 2 (optional): For single words / ambiguous homophones, up to 3 alternative spellings separated by `|`
+const SEGMENTED_SYSTEM_PROMPT: &str = "\
+日本語/英語モードレスIME変換器。raw(ローマ字)・kana(ひらがな)・left_context(直前文脈)から変換結果を出力せよ。説明・文脈の繰り返しは禁止。
+重要: ローマ字や英単語にミスタイプ（文字抜け・重複・隣接キー誤打・長音抜け等）があっても、文脈から意図した正しい日本語・英語に自動補正して変換せよ。小文字で打たれた技術・研究略語（ime, api, gpu, vram, gis, sar, llm等）は自然な大文字表記（IME, API, GPU, VRAM等）にせよ。
+出力ルール:
+- 1行目: 最有力候補。複数文節の日本語・日英混在文は文節ごとに | で区切る。純粋な英語フレーズ/コマンドは | を使わずそのまま出力。
+- 2行目(任意・単文節や同音異義語がある場合): 別の有力な漢字・動詞連用形・カタカナ表記候補を最大5件、| で区切って出力。感情・挨拶・リアクション語の場合は定番の絵文字や顔文字(例: 🙇, m(_ _)m, 🎉, (´・ω・｀))も1〜2件混ぜてよい。
+例:
+raw=\"kyouhaiitenkidesune\" kana=\"きょうはいいてんきですね\"
+今日は|いい|天気ですね
+
+raw=\"rustdeimewotsukuru\" kana=\"るすとでいめをつくる\"
+Rustで|IMEを|作る
+
+raw=\"konichiha\" kana=\"こにちは\"
+こんにちは
+
+raw=\"deta-bunnseki\" kana=\"でたーぶんせき\"
+データ分析
+
+raw=\"git comit -m fix\" kana=\"ぎt こみt -m ふぃx\"
+git commit -m fix
+
+raw=\"docker compose up -d\" kana=\"どcけr こmぽせ うp -d\"
+docker compose up -d
+
+raw=\"koukai\" kana=\"こうかい\"
+公開
+後悔|航海|更改
+
+raw=\"tame\" kana=\"ため\"
+ため
+溜め|貯め|為|タメ
+
+left_context=\"明日の会議の資料を\" raw=\"shuseisuru\" kana=\"しゅうせいする\"
+修正する
+修整する|しゅうせいする";
+
+/// Compact prompt for generating alternative candidates for a single selected clause/word.
+const CLAUSE_ALT_SYSTEM_PROMPT: &str = "\
+日本語/英語IMEの単語・文節の再変換エンジン。指定された対象文節(target)と同じ読み・意味の別表記候補（漢字/ひらがな/カタカナ/英字/同音異義語）を、前後文脈に合う順で最大4件、| 区切りで1行のみ出力せよ。説明禁止。
+例:
+before=\"Rustで\" target=\"IMEを\" after=\"作る\" -> IMEを|イメを|imeを|いめを
+before=\"RustでIMEを\" target=\"作る\" after=\"\" -> 作る|つくる|創る|造る
+before=\"明日の会議の資料を\" target=\"修正する\" after=\"\" -> 修正する|修整する|しゅうせいする";
+
+impl LlmClient {
+    pub fn new(config: LlmConfig) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(1200))
+            .timeout(Duration::from_millis(config.timeout_ms))
+            .build();
+        Self {
+            config,
+            agent,
+            last_warm_at: Mutex::new(None),
+            preloading: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns `true` if the model may have been unloaded from VRAM (idle > 4 min) and
+    /// atomically claims the preload slot so a background thread can warm it up while typing.
+    pub fn try_claim_preload(&self) -> bool {
+        let needs_preload = match self.last_warm_at.lock() {
+            Ok(guard) => match *guard {
+                None => true,
+                Some(t) => t.elapsed() >= Duration::from_secs(240),
+            },
+            Err(_) => false,
+        };
+        if !needs_preload {
+            return false;
+        }
+        self.preloading
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// Preloads the model into VRAM silently (for Ollama, uses empty-prompt `/api/generate`
+    /// with `keep_alive: "5m"`, generating 0 tokens so VRAM frees automatically after 5m idle).
+    pub fn preload_now(&self) {
+        let started = Instant::now();
+        let is_ollama = self
+            .config
+            .endpoint_url
+            .trim_end_matches('/')
+            .ends_with("/api/chat");
+
+        let ok = if is_ollama {
+            let gen_url = self
+                .config
+                .endpoint_url
+                .trim_end_matches('/')
+                .trim_end_matches("/api/chat");
+            let preload_url = format!("{gen_url}/api/generate");
+            let body = json!({
+                "model": self.config.model,
+                "prompt": "",
+                "keep_alive": "5m"
+            });
+            let preload_agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_millis(1500))
+                .timeout(Duration::from_secs(25))
+                .build();
+            match preload_agent.post(&preload_url).send_json(body) {
+                Ok(_) => {
+                    println!(
+                        "[PRELOAD] Ollama {} loaded into VRAM ({} ms, keep_alive=5m)",
+                        self.config.model,
+                        started.elapsed().as_millis()
+                    );
+                    true
+                }
+                Err(err) => {
+                    eprintln!("[PRELOAD] Ollama preload failed: {err}");
+                    false
+                }
+            }
+        } else {
+            let ctx = ContextSnapshot::default();
+            self.convert_segmented(&ctx, "ohayou", "おはよう", "").is_ok()
+        };
+
+        if ok {
+            if let Ok(mut guard) = self.last_warm_at.lock() {
+                *guard = Some(Instant::now());
+            }
+        }
+        self.preloading.store(false, Ordering::SeqCst);
+    }
+
+    pub fn mark_warm(&self) {
+        if let Ok(mut guard) = self.last_warm_at.lock() {
+            *guard = Some(Instant::now());
+        }
+    }
+
+    /// Returns `true` if the model was recently warmed/used (< 4.5 min ago) and is hot in VRAM.
+    pub fn is_warm(&self) -> bool {
+        self.last_warm_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|t| t.elapsed() < Duration::from_secs(270))
+            .unwrap_or(false)
+    }
+
+    fn post_chat(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_tokens: u32,
+        stop: Option<&[&str]>,
+    ) -> Result<String, String> {
+        let is_ollama_native = self
+            .config
+            .endpoint_url
+            .trim_end_matches('/')
+            .ends_with("/api/chat");
+
+        let body = if is_ollama_native {
+            let mut opts = json!({
+                "temperature": 0.0,
+                "num_predict": max_tokens,
+            });
+            if let Some(s) = stop {
+                opts["stop"] = json!(s);
+            }
+            json!({
+                "model": self.config.model,
+                "stream": false,
+                "think": false,
+                "keep_alive": "5m",
+                "options": opts,
+                "messages": [
+                    ChatMessage { role: "system", content: system_prompt },
+                    ChatMessage { role: "user", content: user_prompt }
+                ]
+            })
+        } else {
+            let mut obj = json!({
+                "model": self.config.model,
+                "temperature": 0.0,
+                "max_tokens": max_tokens,
+                "cache_prompt": true,
+                "messages": [
+                    ChatMessage { role: "system", content: system_prompt },
+                    ChatMessage { role: "user", content: user_prompt }
+                ]
+            });
+            if let Some(s) = stop {
+                obj["stop"] = json!(s);
+            }
+            obj
+        };
+
+        let mut req = self.agent.post(&self.config.endpoint_url);
+        if let Some(key) = &self.config.api_key {
+            req = req.set("Authorization", &format!("Bearer {key}"));
+        }
+
+        let resp = req
+            .send_json(body)
+            .map_err(|e| format!("LLM request failed: {e}"))?;
+
+        if is_ollama_native {
+            let parsed: OllamaChatResponse = resp
+                .into_json()
+                .map_err(|e| format!("Ollama response JSON parse failed: {e}"))?;
+            Ok(parsed.message.content)
+        } else {
+            let parsed: OpenAiChatResponse = resp
+                .into_json()
+                .map_err(|e| format!("OpenAI response JSON parse failed: {e}"))?;
+            Ok(parsed
+                .choices
+                .into_iter()
+                .next()
+                .map(|c| c.message.content)
+                .unwrap_or_default())
+        }
+    }
+
+    /// Converts the full romaji input into clause segments + optional extra homophone candidates.
+    pub fn convert_segmented(
+        &self,
+        context: &ContextSnapshot,
+        raw_romaji: &str,
+        hiragana: &str,
+        profile_snippet: &str,
+    ) -> Result<(ConversionResult, Duration), String> {
+        let started = Instant::now();
+
+        let system_prompt = if profile_snippet.is_empty() {
+            SEGMENTED_SYSTEM_PROMPT.to_string()
+        } else {
+            format!("{SEGMENTED_SYSTEM_PROMPT}{profile_snippet}")
+        };
+
+        let mut parts = Vec::new();
+        if let Some(app) = context.app_name.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(format!("app=\"{app}\""));
+        }
+        if let Some(title) = context.window_title.as_deref().filter(|s| !s.is_empty()) {
+            let short_title: String = title.chars().take(40).collect();
+            parts.push(format!("title=\"{short_title}\""));
+        }
+        if !context.left_context.is_empty() {
+            parts.push(format!("left_context=\"{}\"", context.left_context));
+        }
+        parts.push(format!("raw=\"{raw_romaji}\""));
+        parts.push(format!("kana=\"{hiragana}\""));
+        let user_prompt = parts.join(" ");
+
+        let raw_content = self.post_chat(&system_prompt, &user_prompt, 56, Some(&["\n\n"]))?;
+        self.mark_warm();
+        let parsed = parse_two_line_conversion(&raw_content);
+        Ok((parsed, started.elapsed()))
+    }
+
+    /// Generates alternative candidates for a single clause/word given surrounding text.
+    pub fn convert_clause_alternatives(
+        &self,
+        before: &str,
+        target: &str,
+        after: &str,
+        profile_snippet: &str,
+    ) -> Result<(Vec<String>, Duration), String> {
+        let started = Instant::now();
+        let system_prompt = if profile_snippet.is_empty() {
+            CLAUSE_ALT_SYSTEM_PROMPT.to_string()
+        } else {
+            format!("{CLAUSE_ALT_SYSTEM_PROMPT}{profile_snippet}")
+        };
+        let user_prompt = format!("before=\"{before}\" target=\"{target}\" after=\"{after}\"");
+        let raw_content = self.post_chat(&system_prompt, &user_prompt, 48, Some(&["\n"]))?;
+        let alts = parse_pipe_segments(&raw_content);
+        Ok((alts, started.elapsed()))
+    }
+
+    /// Queries the ultra-fast `zenz-v3.2-small` kana-kanji model on port 8081 (~35-55ms over Tailscale).
+    pub fn convert_zenz(
+        &self,
+        context: &ContextSnapshot,
+        katakana: &str,
+    ) -> Option<(String, Duration)> {
+        let url = self.config.zenz_url.as_deref()?;
+        if katakana.is_empty() {
+            return None;
+        }
+        let started = Instant::now();
+        let prompt = if context.left_context.is_empty() {
+            format!("\u{EE00}{katakana}\u{EE01}")
+        } else {
+            format!("\u{EE02}{}\u{EE00}{katakana}\u{EE01}", context.left_context)
+        };
+        let body = json!({
+            "model": "zenz-v3.2-small",
+            "prompt": prompt,
+            "temperature": 0.0,
+            "max_tokens": 48
+        });
+
+        let resp = self.agent.post(url).send_json(body).ok()?;
+        let parsed: CompletionResponse = resp.into_json().ok()?;
+        let text = parsed.choices.into_iter().next()?.text.trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some((text, started.elapsed()))
+        }
+    }
+}
+
+fn parse_pipe_segments(line: &str) -> Vec<String> {
+    let cleaned = line
+        .trim()
+        .strip_prefix("->")
+        .unwrap_or(line.trim())
+        .trim()
+        .trim_matches('"');
+
+    cleaned
+        .split('|')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn parse_two_line_conversion(raw: &str) -> ConversionResult {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let clauses = lines
+        .first()
+        .map(|l| parse_pipe_segments(l))
+        .unwrap_or_default();
+
+    let extra_candidates = lines
+        .get(1)
+        .map(|l| parse_pipe_segments(l))
+        .unwrap_or_default();
+
+    ConversionResult {
+        clauses,
+        extra_candidates,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_two_line_conversion_and_alternatives() {
+        let r1 = parse_two_line_conversion("公開\n後悔|航海|更改");
+        assert_eq!(r1.clauses, vec!["公開"]);
+        assert_eq!(r1.extra_candidates, vec!["後悔", "航海", "更改"]);
+
+        let r2 = parse_two_line_conversion("Rustで|IMEを|作る");
+        assert_eq!(r2.clauses, vec!["Rustで", "IMEを", "作る"]);
+        assert!(r2.extra_candidates.is_empty());
+    }
+}

@@ -1,0 +1,706 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+use protocol::{CaretRect, ContextSnapshot, EngineRequest, EngineResponse};
+use windows::core::{implement, Interface, Result, GUID};
+use windows::Win32::Foundation::{BOOL, E_INVALIDARG, FALSE, HMODULE, LPARAM, MAX_PATH, TRUE, WPARAM};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, GetKeyboardState, ToUnicode, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT,
+    VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::TextServices::{
+    CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfComposition,
+    ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfDisplayAttributeInfo,
+    ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfEditSession, ITfKeyEventSink,
+    ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl,
+    ITfTextInputProcessor_Impl, ITfThreadMgr, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE,
+    TF_ES_SYNC,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+
+use crate::display_attr::{DisplayAttributeInfo, EnumDisplayAttributeInfo};
+use crate::edit_session::{CompositionEditSession, EditAction, ReadContextEditSession};
+use crate::guid::{GUID_ATTR_INPUT, GUID_ATTR_TARGET_CONVERTED};
+use crate::ipc::PipeClient;
+use crate::{dll_add_ref, dll_release};
+
+static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+static CURRENT_EXE_NAME: OnceLock<String> = OnceLock::new();
+static IS_PASSTHROUGH_HOST: OnceLock<bool> = OnceLock::new();
+
+fn current_exe_name() -> &'static str {
+    CURRENT_EXE_NAME
+        .get_or_init(|| {
+            let mut buf = [0u16; MAX_PATH as usize];
+            let len = unsafe { GetModuleFileNameW(HMODULE::default(), &mut buf) } as usize;
+            if len == 0 {
+                return String::new();
+            }
+            let full = String::from_utf16_lossy(&buf[..len]);
+            full.rsplit(['\\', '/']).next().unwrap_or("").to_string()
+        })
+        .as_str()
+}
+
+fn is_passthrough_host() -> bool {
+    *IS_PASSTHROUGH_HOST.get_or_init(|| {
+        let exe = current_exe_name().to_ascii_lowercase();
+        matches!(
+            exe.as_str(),
+            "mstsc.exe"
+                | "msrdc.exe"
+                | "windowsapp.exe"
+                | "vmconnect.exe"
+                | "vmware.exe"
+                | "vmware-vmx.exe"
+                | "virtualboxvm.exe"
+                | "parsec.exe"
+                | "rustdesk.exe"
+                | "anydesk.exe"
+                | "moonlight.exe"
+                | "vncviewer.exe"
+        )
+    })
+}
+
+fn foreground_window_title() -> Option<String> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+    if len == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+fn is_passthrough_window_title() -> bool {
+    let Some(title) = foreground_window_title() else {
+        return false;
+    };
+    let lower = title.to_ascii_lowercase();
+    title.contains("リモート デスクトップ")
+        || title.contains("リモートデスクトップ")
+        || lower.contains("remote desktop")
+        || lower.contains("novnc")
+}
+
+fn alloc_session_id() -> u64 {
+    let pid = std::process::id() as u64;
+    let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    (pid << 32) | (seq & 0xFFFF_FFFF)
+}
+
+struct State {
+    session_id: u64,
+    thread_mgr: Option<ITfThreadMgr>,
+    client_id: u32,
+    composing: bool,
+    has_undoable_commit: bool,
+    input_attr_atom: u32,
+    target_attr_atom: u32,
+    fallback_buffer: String,
+    pipe: PipeClient,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            session_id: alloc_session_id(),
+            thread_mgr: None,
+            client_id: 0,
+            composing: false,
+            has_undoable_commit: false,
+            input_attr_atom: 0,
+            target_attr_atom: 0,
+            fallback_buffer: String::new(),
+            pipe: PipeClient::new(),
+        }
+    }
+}
+
+#[implement(
+    ITfTextInputProcessorEx,
+    ITfKeyEventSink,
+    ITfCompositionSink,
+    ITfDisplayAttributeProvider
+)]
+pub struct TextService {
+    state: RefCell<State>,
+    composition: Rc<RefCell<Option<ITfComposition>>>,
+}
+
+impl TextService {
+    pub fn new() -> Self {
+        dll_add_ref();
+        Self {
+            state: RefCell::new(State::default()),
+            composition: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    fn is_key_down(vk: i32) -> bool {
+        unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
+    }
+
+    /// Translates virtual key + scancode using the active Windows keyboard layout (full JIS 106/109
+    /// & US 101 support for all letters, digits, brackets `「」()`, `!`, `?`, `@`, `+`, `=`, etc.).
+    fn vkey_to_char(vkey: u16, lparam: LPARAM) -> Option<char> {
+        let mut key_state = [0u8; 256];
+        unsafe {
+            if GetKeyboardState(&mut key_state).is_err() {
+                return None;
+            }
+        }
+        // Clear Ctrl/Alt bits in our snapshot just in case; callers already filter shortcuts
+        key_state[VK_CONTROL.0 as usize] = 0;
+        key_state[VK_MENU.0 as usize] = 0;
+
+        let scancode = ((lparam.0 >> 16) & 0xFF) as u32;
+        let mut buf = [0u16; 4];
+        let count = unsafe { ToUnicode(vkey as u32, scancode, Some(&key_state), &mut buf, 0) };
+        if count == 1 {
+            let ch = char::from_u32(buf[0] as u32)?;
+            // Printable ASCII characters excluding space (Space is handled separately)
+            if ch.is_ascii_graphic() {
+                return Some(ch);
+            }
+        }
+        None
+    }
+
+    fn is_undo_shortcut(&self, vkey: u16) -> bool {
+        !self.state.borrow().composing
+            && self.state.borrow().has_undoable_commit
+            && vkey == VK_BACK.0
+            && Self::is_key_down(VK_CONTROL.0 as i32)
+            && !Self::is_key_down(VK_MENU.0 as i32)
+            && !Self::is_key_down(VK_SHIFT.0 as i32)
+            && !Self::is_key_down(VK_LWIN.0 as i32)
+            && !Self::is_key_down(VK_RWIN.0 as i32)
+    }
+
+    fn should_consume_key(&self, vkey: u16, lparam: LPARAM) -> bool {
+        if is_passthrough_host() || is_passthrough_window_title() {
+            return false;
+        }
+
+        // Ctrl+Backspace right after a commit restores the previous composition for re-conversion!
+        if self.is_undo_shortcut(vkey) {
+            return true;
+        }
+
+        if Self::is_key_down(VK_CONTROL.0 as i32)
+            || Self::is_key_down(VK_MENU.0 as i32)
+            || Self::is_key_down(VK_LWIN.0 as i32)
+            || Self::is_key_down(VK_RWIN.0 as i32)
+        {
+            return false;
+        }
+
+        let shift = Self::is_key_down(VK_SHIFT.0 as i32);
+        let composing = self.state.borrow().composing;
+
+        if Self::vkey_to_char(vkey, lparam).is_some() {
+            return true;
+        }
+
+        // Shift+Space when not composing inserts a full-width space (　)
+        if !composing && shift && vkey == VK_SPACE.0 {
+            return true;
+        }
+
+        if composing {
+            matches!(
+                vkey,
+                x if x == VK_BACK.0
+                    || x == VK_RETURN.0
+                    || x == VK_ESCAPE.0
+                    || x == VK_SPACE.0
+                    || x == VK_TAB.0
+                    || x == VK_LEFT.0
+                    || x == VK_RIGHT.0
+                    || x == VK_UP.0
+                    || x == VK_DOWN.0
+            )
+        } else {
+            false
+        }
+    }
+
+    fn read_context_snapshot(&self, context: &ITfContext) -> (String, Option<CaretRect>) {
+        let client_id = self.state.borrow().client_id;
+        let out_text = Rc::new(RefCell::new(String::new()));
+        let out_rect = Rc::new(RefCell::new(None));
+        let session: ITfEditSession = ReadContextEditSession::new(
+            context.clone(),
+            self.composition.clone(),
+            out_text.clone(),
+            out_rect.clone(),
+            60,
+        )
+        .into();
+        let _ = unsafe { context.RequestEditSession(client_id, &session, TF_ES_SYNC | TF_ES_READ) };
+        let text = out_text.borrow().clone();
+        let rect = *out_rect.borrow();
+        (text, rect)
+    }
+
+    fn request_edit(
+        &self,
+        context: &ITfContext,
+        sink: ITfCompositionSink,
+        action: EditAction,
+    ) -> Result<()> {
+        let client_id = self.state.borrow().client_id;
+        let session: ITfEditSession =
+            CompositionEditSession::new(context.clone(), self.composition.clone(), sink, action)
+                .into();
+        let _hr = unsafe {
+            context.RequestEditSession(client_id, &session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE)?
+        };
+        Ok(())
+    }
+
+    fn handle_fallback_key(
+        &self,
+        context: &ITfContext,
+        sink: ITfCompositionSink,
+        vkey: u16,
+        ch: Option<char>,
+    ) -> Result<BOOL> {
+        let input_atom = self.state.borrow().input_attr_atom;
+        if vkey == VK_RETURN.0 {
+            let text = {
+                let mut st = self.state.borrow_mut();
+                st.composing = false;
+                std::mem::take(&mut st.fallback_buffer)
+            };
+            self.request_edit(context, sink, EditAction::Commit(text))?;
+            return Ok(TRUE);
+        }
+        if vkey == VK_ESCAPE.0 {
+            {
+                let mut st = self.state.borrow_mut();
+                st.composing = false;
+                st.fallback_buffer.clear();
+            }
+            self.request_edit(context, sink, EditAction::Cancel)?;
+            return Ok(TRUE);
+        }
+        if vkey == VK_BACK.0 {
+            let next_text = {
+                let mut st = self.state.borrow_mut();
+                st.fallback_buffer.pop();
+                st.composing = !st.fallback_buffer.is_empty();
+                st.fallback_buffer.clone()
+            };
+            if next_text.is_empty() {
+                self.request_edit(context, sink, EditAction::Cancel)?;
+            } else {
+                self.request_edit(
+                    context,
+                    sink,
+                    EditAction::UpdateComposition {
+                        text: next_text,
+                        active_clause_utf16: None,
+                        input_atom,
+                        target_atom: 0,
+                    },
+                )?;
+            }
+            return Ok(TRUE);
+        }
+        if vkey == VK_SPACE.0 {
+            let next_text = {
+                let mut st = self.state.borrow_mut();
+                st.fallback_buffer.push(' ');
+                st.composing = true;
+                st.fallback_buffer.clone()
+            };
+            self.request_edit(
+                context,
+                sink,
+                EditAction::UpdateComposition {
+                    text: next_text,
+                    active_clause_utf16: None,
+                    input_atom,
+                    target_atom: 0,
+                },
+            )?;
+            return Ok(TRUE);
+        }
+        if let Some(c) = ch {
+            let next_text = {
+                let mut st = self.state.borrow_mut();
+                st.fallback_buffer.push(c);
+                st.composing = true;
+                st.fallback_buffer.clone()
+            };
+            self.request_edit(
+                context,
+                sink,
+                EditAction::UpdateComposition {
+                    text: next_text,
+                    active_clause_utf16: None,
+                    input_atom,
+                    target_atom: 0,
+                },
+            )?;
+            return Ok(TRUE);
+        }
+        Ok(FALSE)
+    }
+}
+
+impl Drop for TextService {
+    fn drop(&mut self) {
+        dll_release();
+    }
+}
+
+impl ITfTextInputProcessor_Impl for TextService_Impl {
+    fn Activate(&self, ptim: Option<&ITfThreadMgr>, tid: u32) -> Result<()> {
+        let Some(thread_mgr) = ptim else {
+            return Ok(());
+        };
+
+        // Register display attribute GUID atoms (best-effort)
+        let (input_atom, target_atom) =
+            if let Ok(cat_mgr) =
+                unsafe { CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER) }
+            {
+                let a1 = unsafe { cat_mgr.RegisterGUID(&GUID_ATTR_INPUT) }.unwrap_or(0);
+                let a2 = unsafe { cat_mgr.RegisterGUID(&GUID_ATTR_TARGET_CONVERTED) }.unwrap_or(0);
+                (a1, a2)
+            } else {
+                (0, 0)
+            };
+
+        {
+            let mut st = self.state.borrow_mut();
+            st.thread_mgr = Some(thread_mgr.clone());
+            st.client_id = tid;
+            st.composing = false;
+            st.has_undoable_commit = false;
+            st.input_attr_atom = input_atom;
+            st.target_attr_atom = target_atom;
+            st.fallback_buffer.clear();
+        }
+
+        let keystroke_mgr: ITfKeystrokeMgr = thread_mgr.cast()?;
+        let sink: ITfKeyEventSink = unsafe { self.cast()? };
+        unsafe {
+            keystroke_mgr.AdviseKeyEventSink(tid, &sink, true)?;
+        }
+        Ok(())
+    }
+
+    fn Deactivate(&self) -> Result<()> {
+        let (thread_mgr, client_id) = {
+            let mut st = self.state.borrow_mut();
+            let sid = st.session_id;
+            let _ = st.pipe.send(&EngineRequest::Reset { session_id: sid });
+            st.pipe.disconnect();
+            st.composing = false;
+            st.has_undoable_commit = false;
+            st.fallback_buffer.clear();
+            (st.thread_mgr.take(), st.client_id)
+        };
+        *self.composition.borrow_mut() = None;
+
+        if let Some(tm) = thread_mgr {
+            if let Ok(keystroke_mgr) = tm.cast::<ITfKeystrokeMgr>() {
+                unsafe {
+                    let _ = keystroke_mgr.UnadviseKeyEventSink(client_id);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ITfTextInputProcessorEx_Impl for TextService_Impl {
+    fn ActivateEx(&self, ptim: Option<&ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
+        self.Activate(ptim, tid)
+    }
+}
+
+impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
+    fn EnumDisplayAttributeInfo(&self) -> Result<IEnumTfDisplayAttributeInfo> {
+        Ok(EnumDisplayAttributeInfo::new().into())
+    }
+
+    fn GetDisplayAttributeInfo(&self, guid: *const GUID) -> Result<ITfDisplayAttributeInfo> {
+        if guid.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        let g = unsafe { *guid };
+        if g == GUID_ATTR_INPUT {
+            Ok(DisplayAttributeInfo::input().into())
+        } else if g == GUID_ATTR_TARGET_CONVERTED {
+            Ok(DisplayAttributeInfo::target_converted().into())
+        } else {
+            Err(E_INVALIDARG.into())
+        }
+    }
+}
+
+impl ITfKeyEventSink_Impl for TextService_Impl {
+    fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
+        let mut st = self.state.borrow_mut();
+        let sid = st.session_id;
+        let _ = st.pipe.send(&EngineRequest::FocusChanged {
+            session_id: sid,
+            focused: fforeground.as_bool(),
+        });
+        if !fforeground.as_bool() {
+            st.composing = false;
+            st.has_undoable_commit = false;
+            st.fallback_buffer.clear();
+        }
+        Ok(())
+    }
+
+    fn OnTestKeyDown(
+        &self,
+        _pic: Option<&ITfContext>,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Result<BOOL> {
+        let vkey = wparam.0 as u16;
+        Ok(if self.should_consume_key(vkey, lparam) {
+            TRUE
+        } else {
+            FALSE
+        })
+    }
+
+    fn OnTestKeyUp(
+        &self,
+        _pic: Option<&ITfContext>,
+        _wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> Result<BOOL> {
+        Ok(FALSE)
+    }
+
+    fn OnKeyDown(
+        &self,
+        pic: Option<&ITfContext>,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Result<BOOL> {
+        let Some(context) = pic else {
+            return Ok(FALSE);
+        };
+        let vkey = wparam.0 as u16;
+        if !self.should_consume_key(vkey, lparam) {
+            return Ok(FALSE);
+        }
+
+        let sink: ITfCompositionSink = unsafe { self.cast()? };
+        let (input_atom, target_atom) = {
+            let st = self.state.borrow();
+            (st.input_attr_atom, st.target_attr_atom)
+        };
+
+        // Handle Ctrl+Backspace undo of the last commit
+        if self.is_undo_shortcut(vkey) {
+            let resp = {
+                let mut st = self.state.borrow_mut();
+                let sid = st.session_id;
+                st.pipe.send(&EngineRequest::UndoLastCommit { session_id: sid })
+            };
+            if let Some(EngineResponse::UndoCommit {
+                delete_utf16_len,
+                restore_display,
+            }) = resp
+            {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.composing = true;
+                    st.has_undoable_commit = false;
+                }
+                self.request_edit(
+                    context,
+                    sink,
+                    EditAction::UndoCommit {
+                        delete_utf16_len,
+                        restore_display,
+                        input_atom,
+                    },
+                )?;
+                return Ok(TRUE);
+            }
+            return Ok(FALSE);
+        }
+
+        let shift = TextService::is_key_down(VK_SHIFT.0 as i32);
+        let ctrl = TextService::is_key_down(VK_CONTROL.0 as i32);
+        let alt = TextService::is_key_down(VK_MENU.0 as i32);
+        let ch = TextService::vkey_to_char(vkey, lparam);
+
+        let (left_context, caret_rect, window_title) = if vkey == VK_SPACE.0 {
+            let (lc, cr) = self.read_context_snapshot(context);
+            (lc, cr, foreground_window_title())
+        } else if vkey == VK_RETURN.0 {
+            (String::new(), None, foreground_window_title())
+        } else {
+            (String::new(), None, None)
+        };
+
+        let app_name = {
+            let name = current_exe_name();
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            }
+        };
+
+        let response = {
+            let mut st = self.state.borrow_mut();
+            let req = EngineRequest::KeyDown {
+                session_id: st.session_id,
+                vkey,
+                ch,
+                shift,
+                ctrl,
+                alt,
+                context: ContextSnapshot {
+                    left_context,
+                    app_name,
+                    window_title,
+                    caret_rect,
+                },
+            };
+            st.pipe.send(&req)
+        };
+
+        match response {
+            Some(EngineResponse::PassThrough) => Ok(FALSE),
+            Some(EngineResponse::UpdateComposition {
+                display_text,
+                active_clause_utf16,
+                ..
+            }) => {
+                self.state.borrow_mut().composing = true;
+                self.request_edit(
+                    context,
+                    sink,
+                    EditAction::UpdateComposition {
+                        text: display_text,
+                        active_clause_utf16,
+                        input_atom,
+                        target_atom,
+                    },
+                )?;
+                Ok(TRUE)
+            }
+            Some(EngineResponse::Commit { text }) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.composing = false;
+                    st.has_undoable_commit = !text.is_empty();
+                }
+                self.request_edit(context, sink, EditAction::Commit(text))?;
+                Ok(TRUE)
+            }
+            Some(EngineResponse::CommitAndStart {
+                commit_text,
+                next_display_text,
+            }) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.composing = true;
+                    st.has_undoable_commit = false;
+                }
+                self.request_edit(
+                    context,
+                    sink,
+                    EditAction::CommitAndStart {
+                        commit_text,
+                        next_display_text,
+                        input_atom,
+                    },
+                )?;
+                Ok(TRUE)
+            }
+            Some(EngineResponse::UndoCommit {
+                delete_utf16_len,
+                restore_display,
+            }) => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.composing = true;
+                    st.has_undoable_commit = false;
+                }
+                self.request_edit(
+                    context,
+                    sink,
+                    EditAction::UndoCommit {
+                        delete_utf16_len,
+                        restore_display,
+                        input_atom,
+                    },
+                )?;
+                Ok(TRUE)
+            }
+            Some(EngineResponse::Cancel) => {
+                self.state.borrow_mut().composing = false;
+                self.request_edit(context, sink, EditAction::Cancel)?;
+                Ok(TRUE)
+            }
+            None => self.handle_fallback_key(context, sink, vkey, ch),
+        }
+    }
+
+    fn OnKeyUp(
+        &self,
+        _pic: Option<&ITfContext>,
+        _wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> Result<BOOL> {
+        Ok(FALSE)
+    }
+
+    fn OnPreservedKey(&self, _pic: Option<&ITfContext>, _rguid: *const GUID) -> Result<BOOL> {
+        Ok(FALSE)
+    }
+}
+
+impl ITfCompositionSink_Impl for TextService_Impl {
+    fn OnCompositionTerminated(
+        &self,
+        _ecwrite: u32,
+        pcomposition: Option<&ITfComposition>,
+    ) -> Result<()> {
+        let is_current = {
+            let current = self.composition.borrow();
+            match (current.as_ref(), pcomposition) {
+                (Some(cur), Some(term)) => cur.as_raw() == term.as_raw(),
+                (Some(_), None) => true,
+                (None, _) => false,
+            }
+        };
+
+        if !is_current {
+            return Ok(());
+        }
+
+        let mut st = self.state.borrow_mut();
+        let sid = st.session_id;
+        let _ = st.pipe.send(&EngineRequest::Reset { session_id: sid });
+        st.composing = false;
+        st.fallback_buffer.clear();
+        *self.composition.borrow_mut() = None;
+        Ok(())
+    }
+}

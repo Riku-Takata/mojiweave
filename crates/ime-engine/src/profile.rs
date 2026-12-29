@@ -1,0 +1,253 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+const MAX_PROMPT_ENTRIES: usize = 40;
+const SPLIT_COMMIT_WINDOW: Duration = Duration::from_secs(12);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LearnedEntry {
+    pub raw: String,
+    pub text: String,
+    pub count: u32,
+    pub updated_epoch_secs: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ProfileFile {
+    entries: Vec<LearnedEntry>,
+}
+
+#[derive(Default)]
+struct SessionTracker {
+    /// If the user cancels a conversion (e.g. `tameapaka` failed to convert nicely),
+    /// we remember it briefly so if they immediately re-type & commit parts (`溜め` + `アパカ`),
+    /// we automatically learn `tameapaka -> 溜めアパカ` with zero user effort!
+    last_cancelled_raw: Option<(String, Instant)>,
+    /// Tracks consecutive short commits right after a cancellation to merge split-typed words.
+    recent_commits_after_cancel: Vec<(String, Instant)>,
+}
+
+/// Zero-effort, automatic user profiler persisted to `user_profile.json`.
+/// Learns from:
+/// 1. Every committed conversion (`raw_romaji -> committed_text`)
+/// 2. Cancelled conversions followed by manual split commits (e.g. cancel `tameapaka`, then commit `溜め` + `アパカ` -> auto-learns `tameapaka -> 溜めアパカ`)
+pub struct UserProfiler {
+    path: PathBuf,
+    entries: Mutex<HashMap<String, LearnedEntry>>,
+    trackers: Mutex<HashMap<u64, SessionTracker>>,
+}
+
+impl UserProfiler {
+    pub fn load_default() -> Self {
+        let path = std::env::var("AI_IME_PROFILE_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("user_profile.json")))
+                    .unwrap_or_else(|| PathBuf::from("user_profile.json"))
+            });
+        Self::load_from(path)
+    }
+
+    pub fn load_from(path: PathBuf) -> Self {
+        let mut map = HashMap::new();
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<ProfileFile>(&content) {
+                for e in parsed.entries {
+                    let key = make_key(&e.raw, &e.text);
+                    map.insert(key, e);
+                }
+            }
+        }
+        Self {
+            path,
+            entries: Mutex::new(map),
+            trackers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn path_display(&self) -> String {
+        self.path.display().to_string()
+    }
+
+    /// Record when a user cancels a conversion so we can auto-learn their manual correction.
+    pub fn record_cancel(&self, session_id: u64, raw_romaji: &str) {
+        let raw = raw_romaji.trim();
+        if raw.len() < 2 {
+            return;
+        }
+        if let Ok(mut trackers) = self.trackers.lock() {
+            let tr = trackers.entry(session_id).or_default();
+            tr.last_cancelled_raw = Some((raw.to_ascii_lowercase(), Instant::now()));
+            tr.recent_commits_after_cancel.clear();
+        }
+    }
+
+    /// Record a committed text. Automatically updates frequencies AND detects split-typed
+    /// corrections after a cancelled conversion.
+    pub fn record_commit(&self, session_id: u64, raw_romaji: &str, committed_text: &str) {
+        let raw = raw_romaji.trim().to_ascii_lowercase();
+        let text = committed_text.trim();
+        if raw.is_empty() || text.is_empty() {
+            return;
+        }
+
+        // 1. Direct learning when raw != text (or user repeatedly commits an exact domain term)
+        let mut learned_something = false;
+        if raw.len() >= 2 && text.chars().count() <= 32 {
+            self.upsert_entry(&raw, text, 1);
+            learned_something = true;
+        }
+
+        // 2. Check if this commit is part of a manual correction after a recent cancellation
+        let mut merged_correction: Option<(String, String)> = None;
+        if let Ok(mut trackers) = self.trackers.lock() {
+            let tr = trackers.entry(session_id).or_default();
+            let now = Instant::now();
+            if let Some((cancelled_raw, cancelled_at)) = tr.last_cancelled_raw.clone() {
+                if raw == cancelled_raw {
+                    // User just committed the cancelled raw directly; stop tracking split correction
+                    tr.last_cancelled_raw = None;
+                    tr.recent_commits_after_cancel.clear();
+                } else if now.duration_since(cancelled_at) <= SPLIT_COMMIT_WINDOW {
+                    tr.recent_commits_after_cancel.push((text.to_string(), now));
+                    if tr.recent_commits_after_cancel.len() >= 2 {
+                        let combined: String = tr
+                            .recent_commits_after_cancel
+                            .iter()
+                            .map(|(t, _)| t.as_str())
+                            .collect();
+                        if combined.chars().count() <= 24 {
+                            merged_correction = Some((cancelled_raw, combined));
+                            // Reset tracker once the split correction has been captured
+                            tr.last_cancelled_raw = None;
+                            tr.recent_commits_after_cancel.clear();
+                        }
+                    }
+                } else {
+                    tr.last_cancelled_raw = None;
+                    tr.recent_commits_after_cancel.clear();
+                }
+            }
+        }
+
+        if let Some((cancelled_raw, combined_text)) = merged_correction {
+            println!(
+                "[PROFILE auto-learned correction] \"{cancelled_raw}\" -> \"{combined_text}\""
+            );
+            // Boost weight (+2) so the corrected form wins immediately next time
+            self.upsert_entry(&cancelled_raw, &combined_text, 2);
+            learned_something = true;
+        }
+
+        if learned_something {
+            self.save_best_effort();
+        }
+    }
+
+    fn upsert_entry(&self, raw: &str, text: &str, delta: u32) {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = make_key(raw, text);
+        if let Ok(mut map) = self.entries.lock() {
+            let entry = map.entry(key).or_insert_with(|| LearnedEntry {
+                raw: raw.to_string(),
+                text: text.to_string(),
+                count: 0,
+                updated_epoch_secs: now_secs,
+            });
+            entry.count = entry.count.saturating_add(delta);
+            entry.updated_epoch_secs = now_secs;
+        }
+    }
+
+    /// Returns exact learned candidates for `raw_romaji`, sorted by highest frequency & recency.
+    pub fn lookup_exact(&self, raw_romaji: &str) -> Vec<String> {
+        let target = raw_romaji.trim().to_ascii_lowercase();
+        let Ok(map) = self.entries.lock() else {
+            return vec![];
+        };
+        let mut matches: Vec<&LearnedEntry> = map
+            .values()
+            .filter(|e| e.raw == target)
+            .collect();
+        matches.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| b.updated_epoch_secs.cmp(&a.updated_epoch_secs))
+        });
+        matches.into_iter().map(|e| e.text.clone()).take(3).collect()
+    }
+
+    /// Formats the top learned terms into a compact prompt snippet injected into `gemma4:12b`'s
+    /// cached system prompt so the LLM adapts to the user's vocabulary (e.g. fighting games, tech).
+    pub fn format_for_prompt(&self) -> String {
+        let Ok(map) = self.entries.lock() else {
+            return String::new();
+        };
+        if map.is_empty() {
+            return String::new();
+        }
+
+        let mut list: Vec<&LearnedEntry> = map.values().collect();
+        list.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| b.updated_epoch_secs.cmp(&a.updated_epoch_secs))
+        });
+
+        let mut out = String::from("\nユーザー頻出・学習済み語彙(優先して反映):\n");
+        for e in list.into_iter().take(MAX_PROMPT_ENTRIES) {
+            out.push_str(&format!("- {} -> {}\n", e.raw, e.text));
+        }
+        out
+    }
+
+    fn save_best_effort(&self) {
+        let snapshot: Vec<LearnedEntry> = match self.entries.lock() {
+            Ok(map) => map.values().cloned().collect(),
+            Err(_) => return,
+        };
+        let file = ProfileFile { entries: snapshot };
+        if let Ok(json) = serde_json::to_string_pretty(&file) {
+            let _ = std::fs::write(&self.path, json);
+        }
+    }
+}
+
+fn make_key(raw: &str, text: &str) -> String {
+    format!("{raw}\0{text}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_learns_split_correction_after_cancel() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ai_ime_profile_test_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        let profiler = UserProfiler::load_from(tmp.clone());
+        // User types "tameapaka", cancels because AI missed it, then commits "溜め" + "アパカ"
+        profiler.record_cancel(1, "tameapaka");
+        profiler.record_commit(1, "tame", "溜め");
+        profiler.record_commit(1, "apaka", "アパカ");
+
+        let exact = profiler.lookup_exact("tameapaka");
+        assert_eq!(exact, vec!["溜めアパカ"]);
+        assert!(profiler.format_for_prompt().contains("tameapaka -> 溜めアパカ"));
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

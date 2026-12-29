@@ -1,0 +1,12 @@
+/target/
+/logs/
+ai-ime.local.json
+personal_snippets.json
+user_profile.json
+data/training_log.jsonl
+data/sft_export.jsonl
+data/dpo_export.jsonl
+data/ai_ime.db
+data/ai_ime.db-shm
+data/ai_ime.db-wal
+*.old

@@ -1,0 +1,445 @@
+/// Fast, allocation-light Romaji -> Hiragana and Hiragana -> Katakana converter.
+/// Used both as a hint to the LLM and as a 0ms fallback candidate.
+pub fn romaji_to_hiragana(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len() * 2);
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Sokuon (double consonant like "tt", "kk", "ss", except "nn")
+        if i + 1 < bytes.len()
+            && bytes[i] == bytes[i + 1]
+            && is_consonant(bytes[i])
+            && bytes[i] != b'n'
+        {
+            out.push('っ');
+            i += 1;
+            continue;
+        }
+
+        // Handle "nn": before a vowel or 'y' (e.g. "konnichiha"), only consume 1 'n' as 'ん'
+        // so the second 'n' combines with the vowel ("ni" -> "に"). Otherwise consume both ("nn" -> "ん").
+        if i + 1 < bytes.len() && bytes[i] == b'n' && bytes[i + 1] == b'n' {
+            out.push('ん');
+            if i + 2 < bytes.len() && matches!(bytes[i + 2], b'a' | b'i' | b'u' | b'e' | b'o' | b'y')
+            {
+                i += 1;
+            } else {
+                i += 2;
+            }
+            continue;
+        }
+
+        // Try 4, 3, 2, 1-char matches
+        if let Some((kana, consumed)) = match_table(&lower[i..]) {
+            out.push_str(kana);
+            i += consumed;
+            continue;
+        }
+
+        // Single 'n' followed by consonant (not 'y' or vowel) or end of string -> 'ん'
+        if bytes[i] == b'n' {
+            if i + 1 >= bytes.len() {
+                out.push('ん');
+                i += 1;
+                continue;
+            }
+            let next = bytes[i + 1];
+            if !matches!(next, b'a' | b'i' | b'u' | b'e' | b'o' | b'y' | b'n') {
+                out.push('ん');
+                i += 1;
+                continue;
+            }
+        }
+
+        // Fallback: keep character as-is
+        let ch = lower[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Live romaji-to-hiragana conversion while the user is still mid-word:
+/// - Preserves uppercase ASCII letters (e.g. `IME`, `API`, `Rust`) inline without breaking
+///   surrounding Japanese hiragana conversion!
+/// - Keeps a trailing single 'n' unconverted so typing "na"/"ni"/"nu"/"ne"/"no" feels natural.
+pub fn romaji_to_hiragana_live(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() * 2);
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Keep uppercase ASCII letters as-is so typing "kyouhaIME" -> "きょうはIME"
+        if bytes[i].is_ascii_uppercase() {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+
+        if i + 1 < bytes.len()
+            && bytes[i] == bytes[i + 1]
+            && is_consonant(bytes[i])
+            && bytes[i] != b'n'
+        {
+            out.push('っ');
+            i += 1;
+            continue;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'n' && bytes[i + 1] == b'n' {
+            out.push('ん');
+            if i + 2 < bytes.len() && matches!(bytes[i + 2], b'a' | b'i' | b'u' | b'e' | b'o' | b'y')
+            {
+                i += 1;
+            } else {
+                i += 2;
+            }
+            continue;
+        }
+
+        if let Some((kana, consumed)) = match_table(&input[i..]) {
+            out.push_str(kana);
+            i += consumed;
+            continue;
+        }
+
+        // Convert 'n' -> 'ん' only when followed by a non-vowel/non-y/non-n lowercase char
+        // or an uppercase letter (e.g. "nihonIME" -> "にほんIME"), NOT at end of string while typing.
+        if bytes[i] == b'n' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if !matches!(next, b'a' | b'i' | b'u' | b'e' | b'o' | b'y' | b'n') {
+                out.push('ん');
+                i += 1;
+                continue;
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Canonical uppercase/mixed-case tech, research, and gaming acronyms that should NOT
+/// be mangled into hiragana/katakana during live preview even when typed in lowercase.
+pub fn canonical_acronym(raw: &str) -> Option<&'static str> {
+    match raw.to_ascii_lowercase().as_str() {
+        "ime" => Some("IME"),
+        "api" => Some("API"),
+        "gpu" => Some("GPU"),
+        "cpu" => Some("CPU"),
+        "vram" => Some("VRAM"),
+        "ram" => Some("RAM"),
+        "ssd" => Some("SSD"),
+        "gis" => Some("GIS"),
+        "sar" => Some("SAR"),
+        "insar" => Some("InSAR"),
+        "llm" => Some("LLM"),
+        "slm" => Some("SLM"),
+        "vlm" => Some("VLM"),
+        "tsf" => Some("TSF"),
+        "dll" => Some("DLL"),
+        "exe" => Some("EXE"),
+        "cli" => Some("CLI"),
+        "gui" => Some("GUI"),
+        "ui" => Some("UI"),
+        "ux" => Some("UX"),
+        "os" => Some("OS"),
+        "pc" => Some("PC"),
+        "ip" => Some("IP"),
+        "lan" => Some("LAN"),
+        "vpn" => Some("VPN"),
+        "url" => Some("URL"),
+        "http" => Some("HTTP"),
+        "https" => Some("HTTPS"),
+        "ssh" => Some("SSH"),
+        "rdp" => Some("RDP"),
+        "sql" => Some("SQL"),
+        "json" => Some("JSON"),
+        "yaml" => Some("YAML"),
+        "toml" => Some("TOML"),
+        "csv" => Some("CSV"),
+        "tsv" => Some("TSV"),
+        "pdf" => Some("PDF"),
+        "png" => Some("PNG"),
+        "jpg" => Some("JPG"),
+        "tiff" => Some("TIFF"),
+        "geotiff" => Some("GeoTIFF"),
+        "ndvi" => Some("NDVI"),
+        "dem" => Some("DEM"),
+        "dsm" => Some("DSM"),
+        "dtm" => Some("DTM"),
+        "qgis" => Some("QGIS"),
+        "gdal" => Some("GDAL"),
+        "cuda" => Some("CUDA"),
+        "wsl" => Some("WSL"),
+        "sa1" => Some("SA1"),
+        "sa2" => Some("SA2"),
+        "sa3" => Some("SA3"),
+        _ => None,
+    }
+}
+
+/// 0ms real-time preview while typing:
+/// - Recognizes common lowercase tech/research acronyms ("ime" -> "IME", "api" -> "API", "vram" -> "VRAM")
+/// - Keeps pure English commands/paths ("docker compose", "git status", "docker") as raw ASCII
+/// - Preserves inline uppercase English words inside Japanese ("kyouhaIMEwo" -> "きょうはIMEを")
+/// - Never reverts an already-converted Japanese sentence back to raw romaji on a single typo!
+pub fn smart_live_preview(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Some(canon) = canonical_acronym(raw) {
+        return canon.to_string();
+    }
+    // Commands, paths, identifiers with spaces/slashes/underscores/colons stay raw ASCII
+    if raw
+        .chars()
+        .any(|c| c == ' ' || c == '_' || c == '/' || c == ':')
+    {
+        return raw.to_string();
+    }
+    // Purely uppercase-initial English word with no Japanese syllables (e.g. "Rust", "GitHub")
+    if raw.chars().all(|c| c.is_ascii_alphabetic())
+        && raw.starts_with(|c: char| c.is_ascii_uppercase())
+    {
+        let live_lower = romaji_to_hiragana_live(&raw.to_ascii_lowercase());
+        let trimmed = live_lower.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        if trimmed.chars().any(|c| c.is_ascii_alphabetic()) || raw.len() <= 5 {
+            return raw.to_string();
+        }
+    }
+
+    let live_kana = romaji_to_hiragana_live(raw);
+
+    // Only revert a SHORT single lowercase word to raw ASCII if it clearly looks like English
+    // (e.g. "docker", "commit", "python") rather than a Japanese sentence with a stray typo.
+    if raw.len() <= 12 && !raw.chars().any(|c| c.is_ascii_uppercase()) {
+        let trimmed_tail = live_kana.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        let leftover_ascii = trimmed_tail
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .count();
+        let kana_count = trimmed_tail
+            .chars()
+            .filter(|c| !c.is_ascii())
+            .count();
+        if leftover_ascii >= 1 && kana_count <= 3 {
+            return raw.to_string();
+        }
+    }
+
+    live_kana
+}
+
+/// Deletes one logical display unit from `raw` on Backspace:
+/// - If the displayed preview ends with a Japanese kana (e.g. "きょうは" from "kyouha"),
+///   deletes the entire romaji sequence for that kana ("ha") in a single Backspace -> "きょう"!
+/// - If the displayed preview ends with an ASCII letter (e.g. "きょうh" or "docker"),
+///   deletes just that 1 ASCII character -> "きょう" or "docke".
+pub fn pop_one_display_unit(raw: &mut String) {
+    if raw.is_empty() {
+        return;
+    }
+    let before = smart_live_preview(raw);
+    let last_display_ch = before.chars().last();
+
+    // Always pop at least 1 raw character
+    raw.pop();
+
+    // If the deleted visual character was an ASCII char (e.g. English or incomplete consonant 'h'), stop here.
+    if last_display_ch.map(|c| c.is_ascii()).unwrap_or(true) {
+        return;
+    }
+
+    // If we deleted a Japanese kana (e.g. 'は' from "kyouha" -> "kyouh" -> "きょうh"),
+    // strip the orphaned trailing lowercase romaji consonant(s) that belonged to that kana.
+    let target_prefix: String = before.chars().take(before.chars().count().saturating_sub(1)).collect();
+    while !raw.is_empty() {
+        let cur = smart_live_preview(raw);
+        if cur == target_prefix {
+            break;
+        }
+        // Only keep popping while the last displayed char is a dangling lowercase ASCII consonant
+        // (leftover from the kana we just deleted, e.g. 'h' from 'ha', 'ky' from 'kyo', 'sh' from 'sha').
+        let ends_with_dangling_romaji = cur
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_lowercase())
+            .unwrap_or(false);
+        if ends_with_dangling_romaji && cur.chars().count() >= target_prefix.chars().count() {
+            raw.pop();
+        } else {
+            break;
+        }
+    }
+}
+
+pub fn hiragana_to_katakana(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| {
+            let code = c as u32;
+            if (0x3041..=0x3096).contains(&code) {
+                char::from_u32(code + 0x60).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn is_consonant(b: u8) -> bool {
+    b.is_ascii_lowercase() && !matches!(b, b'a' | b'i' | b'u' | b'e' | b'o')
+}
+
+fn match_table(s: &str) -> Option<(&'static str, usize)> {
+    // 4-char sequences
+    if s.len() >= 4 {
+        let m = match &s[..4] {
+            "ltsu" | "xtsu" => Some("っ"),
+            _ => None,
+        };
+        if let Some(k) = m {
+            return Some((k, 4));
+        }
+    }
+
+    // 3-char sequences
+    if s.len() >= 3 {
+        let m = match &s[..3] {
+            "kya" => Some("きゃ"), "kyi" => Some("きぃ"), "kyu" => Some("きゅ"), "kye" => Some("きぇ"), "kyo" => Some("きょ"),
+            "gya" => Some("ぎゃ"), "gyi" => Some("ぎぃ"), "gyu" => Some("ぎゅ"), "gye" => Some("ぎぇ"), "gyo" => Some("ぎょ"),
+            "sha" | "sya" => Some("しゃ"), "shi" => Some("し"), "syi" => Some("しぃ"), "shu" | "syu" => Some("しゅ"), "she" | "sye" => Some("しぇ"), "sho" | "syo" => Some("しょ"),
+            "zya" | "jya" => Some("じゃ"), "zyi" | "jyi" => Some("じぃ"), "zyu" | "jyu" => Some("じゅ"), "zye" | "jye" => Some("じぇ"), "zyo" | "jyo" => Some("じょ"),
+            "cha" | "tya" | "cya" => Some("ちゃ"), "chi" => Some("ち"), "tyi" | "cyi" => Some("ちぃ"), "chu" | "tyu" | "cyu" => Some("ちゅ"), "che" | "tye" | "cye" => Some("ちぇ"), "cho" | "tyo" | "cyo" => Some("ちょ"),
+            "tsu" => Some("つ"),
+            "dya" => Some("ぢゃ"), "dyi" => Some("ぢぃ"), "dyu" => Some("ぢゅ"), "dye" => Some("ぢぇ"), "dyo" => Some("ぢょ"),
+            "nya" => Some("にゃ"), "nyi" => Some("にぃ"), "nyu" => Some("にゅ"), "nye" => Some("にぇ"), "nyo" => Some("にょ"),
+            "hya" => Some("ひゃ"), "hyi" => Some("ひぃ"), "hyu" => Some("ひゅ"), "hye" => Some("ひぇ"), "hyo" => Some("ひょ"),
+            "bya" => Some("びゃ"), "byi" => Some("びぃ"), "byu" => Some("びゅ"), "bye" => Some("びぇ"), "byo" => Some("びょ"),
+            "pya" => Some("ぴゃ"), "pyi" => Some("ぴぃ"), "pyu" => Some("ぴゅ"), "pye" => Some("ぴぇ"), "pyo" => Some("ぴょ"),
+            "mya" => Some("みゃ"), "myi" => Some("みぃ"), "myu" => Some("みゅ"), "mye" => Some("みぇ"), "myo" => Some("みょ"),
+            "rya" => Some("りゃ"), "ryi" => Some("りぃ"), "ryu" => Some("りゅ"), "rye" => Some("りぇ"), "ryo" => Some("りょ"),
+            "tha" => Some("てゃ"), "thi" => Some("てぃ"), "thu" => Some("てゅ"), "the" => Some("てぇ"), "tho" => Some("てょ"),
+            "dha" => Some("でゃ"), "dhi" => Some("でぃ"), "dhu" => Some("でゅ"), "dhe" => Some("でぇ"), "dho" => Some("でょ"),
+            "ltu" | "xtu" => Some("っ"),
+            "lya" | "xya" => Some("ゃ"), "lyu" | "xyu" => Some("ゅ"), "lyo" | "xyo" => Some("ょ"),
+            "lwa" | "xwa" => Some("ゎ"),
+            _ => None,
+        };
+        if let Some(k) = m {
+            return Some((k, 3));
+        }
+    }
+
+    // 2-char sequences
+    if s.len() >= 2 {
+        let m = match &s[..2] {
+            "ka" => Some("か"), "ki" => Some("き"), "ku" => Some("く"), "ke" => Some("け"), "ko" => Some("こ"),
+            "ga" => Some("が"), "gi" => Some("ぎ"), "gu" => Some("ぐ"), "ge" => Some("げ"), "go" => Some("ご"),
+            "sa" => Some("さ"), "si" => Some("し"), "su" => Some("す"), "se" => Some("せ"), "so" => Some("そ"),
+            "za" => Some("ざ"), "zi" | "ji" => Some("じ"), "zu" => Some("ず"), "ze" => Some("ぜ"), "zo" => Some("ぞ"),
+            "ja" => Some("じゃ"), "ju" => Some("じゅ"), "je" => Some("じぇ"), "jo" => Some("じょ"),
+            "ta" => Some("た"), "ti" => Some("ち"), "tu" => Some("つ"), "te" => Some("て"), "to" => Some("と"),
+            "da" => Some("だ"), "di" => Some("ぢ"), "du" => Some("づ"), "de" => Some("で"), "do" => Some("ど"),
+            "na" => Some("な"), "ni" => Some("に"), "nu" => Some("ぬ"), "ne" => Some("ね"), "no" => Some("の"),
+            "n'" | "xn" => Some("ん"),
+            "ha" => Some("は"), "hi" => Some("ひ"), "hu" | "fu" => Some("ふ"), "he" => Some("へ"), "ho" => Some("ほ"),
+            "fa" => Some("ふぁ"), "fi" => Some("ふぃ"), "fe" => Some("ふぇ"), "fo" => Some("ふぉ"),
+            "ba" => Some("ば"), "bi" => Some("び"), "bu" => Some("ぶ"), "be" => Some("べ"), "bo" => Some("ぼ"),
+            "pa" => Some("ぱ"), "pi" => Some("ぴ"), "pu" => Some("ぷ"), "pe" => Some("ぺ"), "po" => Some("ぽ"),
+            "ma" => Some("ま"), "mi" => Some("み"), "mu" => Some("む"), "me" => Some("め"), "mo" => Some("も"),
+            "ya" => Some("や"), "yu" => Some("ゆ"), "yo" => Some("よ"),
+            "ra" => Some("ら"), "ri" => Some("り"), "ru" => Some("る"), "re" => Some("れ"), "ro" => Some("ろ"),
+            "wa" => Some("わ"), "wi" => Some("うぃ"), "we" => Some("うぇ"), "wo" => Some("を"),
+            "va" => Some("ゔぁ"), "vi" => Some("ゔぃ"), "vu" => Some("ゔ"), "ve" => Some("ゔぇ"), "vo" => Some("ゔぉ"),
+            "la" | "xa" => Some("ぁ"), "li" | "xi" => Some("ぃ"), "lu" | "xu" => Some("ぅ"), "le" | "xe" => Some("ぇ"), "lo" | "xo" => Some("ぉ"),
+            _ => None,
+        };
+        if let Some(k) = m {
+            return Some((k, 2));
+        }
+    }
+
+    // 1-char sequences (includes JIS Japanese punctuation & brackets)
+    let m = match &s[..1] {
+        "a" => Some("あ"),
+        "i" => Some("い"),
+        "u" => Some("う"),
+        "e" => Some("え"),
+        "o" => Some("お"),
+        "-" => Some("ー"),
+        "," => Some("、"),
+        "." => Some("。"),
+        "[" => Some("「"),
+        "]" => Some("」"),
+        "!" => Some("！"),
+        "?" => Some("？"),
+        "(" => Some("（"),
+        ")" => Some("）"),
+        _ => None,
+    };
+    m.map(|k| (k, 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_basic_romaji() {
+        assert_eq!(romaji_to_hiragana("konnichiha"), "こんにちは");
+        assert_eq!(romaji_to_hiragana("nihongo"), "にほんご");
+        assert_eq!(romaji_to_hiragana("gakkou"), "がっこう");
+        assert_eq!(romaji_to_hiragana("shashin"), "しゃしん");
+        assert_eq!(romaji_to_hiragana("chotto"), "ちょっと");
+        assert_eq!(romaji_to_hiragana("ra-men"), "らーめん");
+    }
+
+    #[test]
+    fn converts_hiragana_to_katakana() {
+        assert_eq!(hiragana_to_katakana("らーめん"), "ラーメン");
+        assert_eq!(hiragana_to_katakana("こんぴゅーた"), "コンピュータ");
+    }
+
+    #[test]
+    fn smart_live_preview_distinguishes_japanese_and_english() {
+        assert_eq!(smart_live_preview("kyouha"), "きょうは");
+        assert_eq!(smart_live_preview("tameapaka"), "ためあぱか");
+        assert_eq!(smart_live_preview("kon"), "こn");
+        assert_eq!(smart_live_preview("konni"), "こんに");
+        assert_eq!(smart_live_preview("docker"), "docker");
+        assert_eq!(smart_live_preview("Rust"), "Rust");
+        assert_eq!(smart_live_preview("git status"), "git status");
+        assert_eq!(smart_live_preview("ime"), "IME");
+        assert_eq!(smart_live_preview("vram"), "VRAM");
+        assert_eq!(smart_live_preview("[tesuto]"), "「てすと」");
+        // Inline Shift uppercase does NOT wipe preceding hiragana!
+        assert_eq!(smart_live_preview("kyouhaIMEwotsukuru"), "きょうはIMEをつくる");
+        // Single typo in a Japanese sentence does NOT revert the whole sentence to romaji!
+        assert_eq!(smart_live_preview("kyouhaiitenkidesukt"), "きょうはいいてんきですkt");
+    }
+
+    #[test]
+    fn pop_one_display_unit_deletes_whole_kana_in_one_backspace() {
+        let mut s = "kyouha".to_string(); // きょうは
+        pop_one_display_unit(&mut s);
+        assert_eq!(smart_live_preview(&s), "きょう"); // 1 BS deleted 'は' ("ha")!
+        pop_one_display_unit(&mut s);
+        assert_eq!(smart_live_preview(&s), "きょ"); // 1 BS deleted 'う' ("u")!
+
+        let mut incomplete = "kyouh".to_string(); // きょうh
+        pop_one_display_unit(&mut incomplete);
+        assert_eq!(smart_live_preview(&incomplete), "きょう"); // 1 BS deleted stray 'h'!
+
+        let mut eng = "docker".to_string();
+        pop_one_display_unit(&mut eng);
+        assert_eq!(smart_live_preview(&eng), "docke");
+    }
+}
