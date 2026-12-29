@@ -383,7 +383,9 @@ impl LlmClient {
         parts.push(format!("kana=\"{hiragana}\""));
         let user_prompt = parts.join(" ");
 
-        let raw_content = self.post_chat(&system_prompt, &user_prompt, 56, Some(&["\n\n"]))?;
+        let max_tokens = ((hiragana.chars().count() as u32) * 2 + 48).clamp(64, 256);
+        let raw_content =
+            self.post_chat(&system_prompt, &user_prompt, max_tokens, Some(&["\n\n"]))?;
         self.mark_warm();
         let parsed = parse_two_line_conversion(&raw_content);
         Ok((parsed, started.elapsed()))
@@ -425,11 +427,12 @@ impl LlmClient {
         } else {
             format!("\u{EE02}{}\u{EE00}{katakana}\u{EE01}", context.left_context)
         };
+        let max_tokens = ((katakana.chars().count() as u32) * 2 + 16).clamp(48, 256);
         let body = json!({
             "model": "zenz-v3.2-small",
             "prompt": prompt,
             "temperature": 0.0,
-            "max_tokens": 48
+            "max_tokens": max_tokens
         });
 
         let resp = self.agent.post(url).send_json(body).ok()?;

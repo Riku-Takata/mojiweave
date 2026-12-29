@@ -378,7 +378,13 @@ impl EngineCore {
         let raw_owned = raw.to_string();
         std::thread::spawn(move || {
             let ctx = ContextSnapshot::default();
+            let kata_chars = kata.chars().count();
             if let Some((converted, _elapsed)) = llm.convert_zenz(&ctx, &kata) {
+                // Truncation guard: reject suspiciously short outputs (< 30% of kana length)
+                // so a truncated live conversion can never hide the tail of a long sentence.
+                if kata_chars >= 6 && converted.chars().count() * 3 < kata_chars {
+                    return;
+                }
                 if let Ok(mut map) = cache.lock() {
                     let should_update = match map.get(&session_id) {
                         Some(existing) if existing.generation > generation => false,
