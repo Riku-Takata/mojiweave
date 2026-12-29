@@ -127,13 +127,20 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-startup.ps1
 ### ビルド・インストール（1コマンド）
 ```bash
 # 1. 設定ファイルを作成（サブ機やローカルOllamaのURLを記入）
-cp ai-ime.example.json ai-ime.local.json
+cp -n ai-ime.example.json ai-ime.local.json
 
 # 2. Rustエンジン + Swift InputMethodKit (.app) のビルド & LaunchAgent 自動起動登録
 chmod +x ./macos/build-and-install.sh
 ./macos/build-and-install.sh
 ```
-インストール後、一度 macOS を**ログアウト → 再ログイン**し、「システム設定 → キーボード → テキスト入力 → 入力ソース → 編集 → `+` → 日本語 → **MojiWeave**」を追加すれば有効になります。
+「システム設定 → キーボード → テキスト入力 → 入力ソース → 編集 → +」から **MojiWeave** を追加してください。候補に出ない場合はログアウトして再ログインします。入力ソースを切り替え、テキストエディットで `ka` と打つと「か」が表示されます。
+
+### macOS の設定と学習データ
+インストール先は `~/Library/Application Support/MojiWeave/` です。旧版の `Minamo` フォルダがあり、新しい保存先がまだない場合は、インストール時にフォルダごと移動します。初回のみリポジトリの `ai-ime.local.json` をコピーします。以降はインストール先の設定を編集し、`launchctl kickstart -k "gui/$(id -u)/com.aiime.engine"` で反映します。
+
+- `data/ai_ime.db` に確定履歴と候補の選択履歴、`data/training_log.jsonl` に学習用の確定例、`user_profile.json` に学習した語彙を保存します。これらのファイルは平文で、`logs/` にも変換時の入力や候補が残ることがあります。
+- 変換や先読みでは、入力中の文字列、直前の文脈、アプリ名、学習済み語彙などが設定先の推論サーバーに送られることがあります。推論もこのMacだけで行う場合は、接続先をローカルに設定してください。
+- 件数の確認には `"$HOME/Library/Application Support/MojiWeave/ime-engine" --stats` を使います。
 
 ---
 
