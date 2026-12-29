@@ -6,9 +6,10 @@ enum AiImeAppState {
     static var sharedCandidates: IMKCandidates?
 }
 
-let connectionName = Bundle.main.infoDictionary?["InputMethodConnectionName"] as? String
-    ?? "AiIme_1_Connection"
+let application = NSApplication.shared
 let bundleIdentifier = Bundle.main.bundleIdentifier ?? "com.aiime.inputmethod.AiIme"
+let connectionName = Bundle.main.infoDictionary?["InputMethodConnectionName"] as? String
+    ?? "\(bundleIdentifier)_Connection"
 
 AiImeAppState.server = IMKServer(name: connectionName, bundleIdentifier: bundleIdentifier)
 if let server = AiImeAppState.server {
@@ -18,4 +19,4 @@ if let server = AiImeAppState.server {
     )
 }
 
-NSApplication.shared.run()
+application.run()

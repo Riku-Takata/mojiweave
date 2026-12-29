@@ -19,7 +19,7 @@
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>InputMethodConnectionName</key>
-    <string>AiIme_1_Connection</string>
+    <string>com.aiime.inputmethod.AiIme_Connection</string>
     <key>InputMethodServerControllerClass</key>
     <string>AiImeInputController</string>
     <key>LSBackgroundOnly</key>
