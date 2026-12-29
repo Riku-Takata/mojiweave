@@ -40,20 +40,42 @@ final class AiImeInputController: IMKInputController {
 
     private func updatePanel(_ update: [String: Any]) {
         let candidates = update["candidates"] as? [[String: Any]] ?? []
+        let previousPage = page
         page = CandidatePage(candidates: candidates.compactMap { $0["text"] as? String },
                              selected: update["selected_index"] as? Int ?? 0)
         guard let panel = AiImeAppState.sharedCandidates else { return }
-        guard !page.rows.isEmpty else {
-            panel.hide()
-            return
-        }
+
         updatingPanel = true
         defer { updatingPanel = false }
-        panel.update()
-        panel.show()
-        let identifier = panel.candidateStringIdentifier(page.rows[page.selectedRow])
-        if identifier != NSNotFound {
-            _ = panel.selectCandidate(withIdentifier: identifier)
+
+        switch page.syncAction(from: previousPage, panelVisible: panel.isVisible()) {
+        case .hide:
+            panel.hide()
+        case .reload(let selectRow):
+            panel.update()
+            panel.show()
+            movePanelHighlight(panel, by: selectRow)
+        case .move(let fallbackDelta):
+            let delta: Int
+            if let currentText = panel.selectedCandidateString()?.string,
+               let currentRow = page.rows.firstIndex(of: currentText) {
+                delta = page.selectedRow - currentRow
+            } else {
+                delta = fallbackDelta
+            }
+            movePanelHighlight(panel, by: delta)
+        }
+    }
+
+    private func movePanelHighlight(_ panel: IMKCandidates, by delta: Int) {
+        if delta > 0 {
+            for _ in 0..<delta {
+                panel.moveDown(nil)
+            }
+        } else if delta < 0 {
+            for _ in 0..<(-delta) {
+                panel.moveUp(nil)
+            }
         }
     }
 

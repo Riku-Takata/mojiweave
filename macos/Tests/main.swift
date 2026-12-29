@@ -34,10 +34,18 @@ precondition(client.send(["Reset": ["session_id": session]])?["Cancel"] != nil)
 let choices = (0..<10).map { "候補\($0)" }
 let page = CandidatePage(candidates: choices, selected: 8)
 precondition(page.rows.count == 3 && page.selectedRow == 1)
-precondition(page.rows == ["　候補7", "▶ 候補8", "　候補9"])
+precondition(page.rows == ["候補7", "候補8", "候補9"])
 precondition(page.selectionKey(for: page.rows[1]) == 0x32)
-precondition(page.selectionKey(for: "▶ 候補0") == nil)
+precondition(page.selectionKey(for: "候補0") == nil)
 precondition(CandidatePage(candidates: choices, selected: 10).rows.isEmpty)
+
+let firstPage0 = CandidatePage(candidates: choices, selected: 0)
+let firstPage2 = CandidatePage(candidates: choices, selected: 2)
+precondition(firstPage0.syncAction(from: CandidatePage(), panelVisible: false) == .reload(selectRow: 0))
+precondition(firstPage2.syncAction(from: firstPage0, panelVisible: true) == .move(delta: 2))
+precondition(firstPage0.syncAction(from: firstPage2, panelVisible: true) == .move(delta: -2))
+precondition(page.syncAction(from: firstPage2, panelVisible: true) == .reload(selectRow: 1))
+precondition(CandidatePage().syncAction(from: page, panelVisible: true) == .hide)
 
 for ch in "hennkannya" {
     _ = key(Int(ch.uppercased().utf8.first!), String(ch))
