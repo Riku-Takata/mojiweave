@@ -1,13 +1,3 @@
-// Before a vowel the second n starts a new syllable (konnichiha).
-// Before y, nn completes ん. A following nya needs its own n (konnnyaku).
-fn double_n_width(next: Option<&u8>) -> usize {
-    if matches!(next, Some(b'a' | b'i' | b'u' | b'e' | b'o')) {
-        1
-    } else {
-        2
-    }
-}
-
 /// Fast, allocation-light Romaji -> Hiragana and Hiragana -> Katakana converter.
 /// Used both as a hint to the LLM and as a 0ms fallback candidate.
 pub fn romaji_to_hiragana(input: &str) -> String {
@@ -28,9 +18,12 @@ pub fn romaji_to_hiragana(input: &str) -> String {
             continue;
         }
 
+        // Standard JIS / IME rule: "nn" always commits "ん" (consuming both 'n's),
+        // so "nn" + vowel produces "んあ/んい/んう/んえ/んお" (e.g. "hannei" -> "はんえい")
+        // and "ん" + na-row requires "nnn" + vowel (e.g. "konnnichiha" -> "こんにちは").
         if i + 1 < bytes.len() && bytes[i] == b'n' && bytes[i + 1] == b'n' {
             out.push('ん');
-            i += double_n_width(bytes.get(i + 2));
+            i += 2;
             continue;
         }
 
@@ -122,7 +115,7 @@ pub fn romaji_to_hiragana_live(input: &str) -> String {
 
         if i + 1 < bytes.len() && bytes[i] == b'n' && bytes[i + 1] == b'n' {
             out.push('ん');
-            i += double_n_width(bytes.get(i + 2));
+            i += 2;
             continue;
         }
 
@@ -417,7 +410,7 @@ mod tests {
 
     #[test]
     fn converts_basic_romaji() {
-        assert_eq!(romaji_to_hiragana("konnichiha"), "こんにちは");
+        assert_eq!(romaji_to_hiragana("konnnichiha"), "こんにちは");
         assert_eq!(romaji_to_hiragana("nihongo"), "にほんご");
         assert_eq!(romaji_to_hiragana("gakkou"), "がっこう");
         assert_eq!(romaji_to_hiragana("shashin"), "しゃしん");
@@ -426,8 +419,15 @@ mod tests {
     }
 
     #[test]
-    fn double_n_finishes_before_y_in_preview_and_conversion() {
+    fn double_n_finishes_before_vowels_and_y_in_preview_and_conversion() {
         for (raw, expected) in [
+            ("hannei", "はんえい"),
+            ("hanneishiteru", "はんえいしてる"),
+            ("tenninn", "てんいん"),
+            ("genninn", "げんいん"),
+            ("rennai", "れんあい"),
+            ("konnnichiha", "こんにちは"),
+            ("honnne", "ほんね"),
             ("hennkannyayuumeijinn", "へんかんやゆうめいじん"),
             ("konnnyaku", "こんにゃく"),
             ("konnyaku", "こんやく"),
@@ -438,8 +438,8 @@ mod tests {
             ("nyu", "にゅ"),
             ("nyo", "にょ"),
             ("n'ya", "んや"),
+            ("n'e", "んえ"),
             ("kanji", "かんじ"),
-            ("konnichiha", "こんにちは"),
         ] {
             assert_eq!(romaji_to_hiragana(raw), expected, "{raw}");
             assert_eq!(smart_live_preview(raw), expected, "{raw}");
@@ -448,6 +448,14 @@ mod tests {
         let mut raw = "hennkannya".to_string();
         pop_one_display_unit(&mut raw);
         assert_eq!(smart_live_preview(&raw), "へんかん");
+
+        let mut raw_v = "hannei".to_string();
+        pop_one_display_unit(&mut raw_v);
+        assert_eq!(smart_live_preview(&raw_v), "はんえ");
+        pop_one_display_unit(&mut raw_v);
+        assert_eq!(smart_live_preview(&raw_v), "はん");
+        pop_one_display_unit(&mut raw_v);
+        assert_eq!(smart_live_preview(&raw_v), "は");
     }
 
     #[test]
@@ -461,7 +469,8 @@ mod tests {
         assert_eq!(smart_live_preview("kyouha"), "きょうは");
         assert_eq!(smart_live_preview("tameapaka"), "ためあぱか");
         assert_eq!(smart_live_preview("kon"), "こn");
-        assert_eq!(smart_live_preview("konni"), "こんに");
+        assert_eq!(smart_live_preview("konni"), "こんい");
+        assert_eq!(smart_live_preview("konnni"), "こんに");
         assert_eq!(smart_live_preview("docker"), "docker");
         assert_eq!(smart_live_preview("Rust"), "Rust");
         assert_eq!(smart_live_preview("git status"), "git status");
