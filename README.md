@@ -29,21 +29,34 @@
 
 1 台の PC でも動作しますが、標準・推奨構成は **Mac / Windows のクライアント端末 ＋ サブ機 GPU サーバー（Tailscale Serve 経由 HTTPS）** です。
 
-```text
-[  macOS  ] AiIme.app (InputMethodKit / Swift)   ── Unix Socket ──┐
-            └ カスタム NSPanel 候補ウィンドウ                       │
-[ Windows ] ai_ime_tip.dll (TSF COM DLL / Rust)  ── Named Pipe  ──┼─▶ [ ime-engine (Rust) ]
-                                                                  │     ・0ms かな / 英字プレビュー
-                                                                  │     ・非同期ライブ漢字変換 & 先読みキャッシュ
-                                                                  │     ・ローカル辞書 (JMdict / JMnedict / 絵文字・顔文字)
-                                                                  │     ・ローカル専用プライベートスニペット
-                                                                  │     ・ローカル SQLite (バッファ) + user_profile.json
-                                                                  ▼  Tailscale HTTPS (または localhost)
-                                                       [ サブ機 GPU サーバー / ローカル ]
-                                                       ├─ Ollama (gemma4:12b, keep_alive: 5m, 先読みロード)
-                                                       ├─ llama-server (zenz-v3.2-small, ~40ms 高速変換)
-                                                       └─ ime-engine --sync-server (同期ハブ)
-                                                           └ 集約 SQLite (data/ai_ime.db: 全端末の学習データ蓄積)
+```mermaid
+flowchart LR
+    subgraph Clients["クライアント端末 (macOS / Windows)"]
+        mac["macOS: AiIme.app (InputMethodKit / Swift + カスタム NSPanel)"]
+        win["Windows: ai_ime_tip.dll (TSF COM DLL / Rust)"]
+    end
+
+    subgraph Engine["各端末の常駐エンジン: ime-engine (Rust)"]
+        core["0ms かな・英字プレビュー / 非同期ライブ変換 / 先読みキャッシュ"]
+        local_data["ローカル辞書 (JMdict・JMnedict・絵文字) / プライベートスニペット"]
+        local_db[("ローカル SQLite (バッファ) + user_profile.json")]
+    end
+
+    subgraph Hub["サブ機 GPU サーバー / ローカル (Tailscale HTTPS または localhost)"]
+        ollama["Ollama (gemma4:12b, keep_alive: 5m, 先読みロード)"]
+        zenz["llama-server (zenz-v3.2-small, ~40ms 高速変換)"]
+        sync_srv["ime-engine --sync-server (同期ハブ)"]
+        hub_db[("集約 SQLite (data/ai_ime.db: 全端末の学習データ蓄積)")]
+    end
+
+    mac -- "Unix Socket" --> core
+    win -- "Named Pipe" --> core
+    core --- local_data
+    core --- local_db
+    core -- "文脈付き分節変換 / 先読み" --> ollama
+    core -- "高速かな漢字変換 / ライブ変換" --> zenz
+    local_db <-- "語彙 CRDT 双方向同期 / ログ集約" --> sync_srv
+    sync_srv --> hub_db
 ```
 
 - **サブ機 GPU サーバー構成**:
@@ -93,13 +106,22 @@ MojiWeave は **「日常のタイピングそのものを、自分専用モデ�
 
 ### 1. ローカル SQLite ＋ サブ機ハブ SQLite の 2 層構造
 
-```text
-[ Mac / Windows 各端末 ]                        [ サブ機ハブ (--sync-server) ]
-  ・確定時にまずローカル SQLite へ 0ms 保存         ・集約 SQLite (data/ai_ime.db) に全端末分を蓄積
-    (オフライン・サブ機停止中でも一切止まらない)       ├─ commits / preferences（Mac＋Win 全端末分）
-                                                     └─ remote_profile_entries（語彙 CRDT 状態）
-        ├── 学習ログ (commits / preferences) ────────────▶ 未送信分を一方向で冪等集約
-        └── 変換語彙 (user_profile.json) ◀──────────────▶ 端末別カウント (CRDT) で双方向同期
+```mermaid
+flowchart LR
+    subgraph Device["Mac / Windows 各端末 (オフライン・0ms 動作)"]
+        dev_db[("ローカル SQLite (data/ai_ime.db)")]
+        dev_prof["user_profile.json (端末内 0ms 参照)"]
+    end
+
+    subgraph SubHub["サブ機ハブ (ime-engine --sync-server)"]
+        hub_commits[("集約 SQLite: commits / preferences (Mac + Win 全端末分)")]
+        hub_prof[("集約 SQLite: remote_profile_entries (語彙 CRDT)")]
+        export["--export-sft / --export-dpo (LoRA / DPO 学習データ出力)"]
+    end
+
+    dev_db -- "未送信ログを一方向で冪等集約" --> hub_commits
+    dev_prof <-- "端末別カウント (CRDT) で双方向同期" --> hub_prof
+    hub_commits --> export
 ```
 
 - **打鍵時は常にローカル完結（0ms）**: 確定時はまず端末側の `data/ai_ime.db` と `user_profile.json` に書き込みます。
