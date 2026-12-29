@@ -9,7 +9,7 @@ func key(_ code: Int, _ ch: String? = nil) -> [String: Any] {
     let body: [String: Any] = [
         "session_id": session, "vkey": code, "ch": ch as Any,
         "shift": false, "ctrl": false, "alt": false,
-        "context": ["left_context": "", "app_name": "Minamo tests"]
+        "context": ["left_context": "", "app_name": "MojiWeave tests"]
     ]
     guard let response = client.send(["KeyDown": body]) else {
         fatalError("Missing engine response for key \(code)")
