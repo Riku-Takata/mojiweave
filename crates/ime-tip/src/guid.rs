@@ -19,4 +19,4 @@ pub const GUID_ATTR_TARGET_CONVERTED: GUID = GUID::from_u128(0x8a4e2f10_7c3b_4d9
 /// Japanese (Japan) LANGID = 0x0411
 pub const LANGID_JAPANESE: u16 = 0x0411;
 
-pub const IME_DESC: &str = "Minamo";
+pub const IME_DESC: &str = "MojiWeave";
