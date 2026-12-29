@@ -131,7 +131,7 @@ fn run_ui_thread(hwnd_out: Arc<AtomicIsize>) {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             class_name,
-            w!("Minamo Candidates"),
+            w!("MojiWeave Candidates"),
             WS_POPUP | WS_BORDER,
             0,
             0,
