@@ -289,7 +289,7 @@ impl EngineCore {
             private.clear_sensitive_fields(&mut ctx_owned);
             let profile_snippet = profiler.format_for_prompt(&private);
             if let Ok((res, elapsed)) =
-                llm.convert_segmented(&ctx_owned, &raw_owned, &hira, &profile_snippet)
+                llm.convert_segmented("prefetch", &ctx_owned, &raw_owned, &hira, &profile_snippet)
             {
                 if !res.clauses.is_empty() {
                     println!(
@@ -399,7 +399,7 @@ impl EngineCore {
         std::thread::spawn(move || {
             let ctx = ContextSnapshot::default();
             let kata_chars = kata.chars().count();
-            if let Some((converted, _elapsed)) = llm.convert_zenz(&ctx, &kata) {
+            if let Some((converted, _elapsed)) = llm.convert_zenz("live_zenz", &ctx, &kata) {
                 // Truncation guard: reject suspiciously short outputs (< 30% of kana length)
                 // so a truncated live conversion can never hide the tail of a long sentence.
                 if kata_chars >= 6 && converted.chars().count() * 3 < kata_chars {
@@ -1016,6 +1016,7 @@ impl EngineCore {
             .and_then(|m| m.get(&cache_key).cloned());
 
         let (segments, extra_candidates, zenz_res) = if let Some((segs, extra)) = cached {
+            crate::diagnostics::conversion("cache_hit");
             println!("[CACHE HIT 0ms] raw=\"{raw}\" -> {:?}", segs);
             (segs, extra, None)
         } else {
@@ -1023,11 +1024,11 @@ impl EngineCore {
             let (llm_res, zenz_res) = std::thread::scope(|s| {
                 let llm_handle = s.spawn(|| {
                     self.llm
-                        .convert_segmented(context, raw, &hira, &profile_snippet)
+                        .convert_segmented("segmented", context, raw, &hira, &profile_snippet)
                 });
                 let zenz_handle = s.spawn(|| {
                     if run_zenz {
-                        self.llm.convert_zenz(context, &kata)
+                        self.llm.convert_zenz("zenz", context, &kata)
                     } else {
                         None
                     }
@@ -1145,6 +1146,7 @@ impl EngineCore {
                     label: CandidateKind::Kanji,
                 })
             } else {
+                crate::diagnostics::conversion("kana_fallback");
                 ClauseState::new(Candidate {
                     text: hira.clone(),
                     label: CandidateKind::Hiragana,

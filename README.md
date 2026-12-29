@@ -9,6 +9,27 @@
 
 ---
 
+## 青い円と変換失敗を調べる
+
+診断は初期状態でオフです。Windows ではリポジトリ直下の PowerShell で以下を実行します。エンジンが再起動するので、先に入力を確定してください。
+
+```powershell
+cargo build --release --locked -p ime-engine
+# ビルド成功後に実行
+New-Item -ItemType Directory -Force logs
+New-Item -ItemType File -Force logs/diagnostics.enabled
+.\scripts\start-engine.ps1
+Get-Content logs/diagnostics.jsonl -Tail 30 -Wait
+```
+
+表示を終了するには Ctrl+C を押します。収集を止めるには `Remove-Item logs/diagnostics.enabled` を実行し、再度 `.\scripts\start-engine.ps1` を実行します。実行中の exe をビルドで上書きできない場合は、先に `.\scripts\stop-engine.ps1` で停止してください。
+
+- `ts_ms` は Unix 時刻（ミリ秒）です。`started` で起動を確認できます。Windows では標準の矢印付き青い円（`appstarting`）と待機カーソル（`wait`）を約500ミリ秒ごとに確認し、`cursor_start` と `cursor_end` に記録します。
+- `processes` は表示直前の約5秒間と表示中に新たに観測した実行ファイル名です。観測時刻は `observed_ms` です。1回の確認につき最大32件で、短命なプロセスや独自カーソルを見逃すことがあります。時刻の一致だけでは原因を断定できません。`monitor_error` は観測の失敗です。
+- `request` は変換（`segmented`、`zenz`）、追加候補（`alternatives`）、先読み（`prefetch`、`live_zenz`）、試行変換（`warmup`）の終了時刻、所要時間（`elapsed_ms`）、結果を示します。`http_error` の場合は HTTP ステータスも確認できます。`conversion` の `kana_fallback` は変換候補が得られずひらがなに戻った場合、`cache_hit` はキャッシュを使った場合です。
+
+診断ファイルには入力文、候補の本文、ウィンドウタイトル、コマンドライン、URL、認証情報を保存しません。実行ファイル名が含まれるため共有前に確認してください。約2 MiB ごとに `logs/diagnostics.previous.jsonl` に切り替え、直近2世代を保持します。書き込みが追いつかない場合はイベントを破棄します。既存の学習データや標準出力の扱いは変わりません。
+
 ## 何ができるか（変換イメージ）
 
 | 入力（モード切替なし） | 動作・変換結果 | 特徴 |

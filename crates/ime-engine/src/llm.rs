@@ -249,7 +249,7 @@ impl LlmClient {
             }
         } else {
             let ctx = ContextSnapshot::default();
-            self.convert_segmented(&ctx, "ohayou", "おはよう", "")
+            self.convert_segmented("warmup", &ctx, "ohayou", "おはよう", "")
                 .is_ok()
         };
 
@@ -279,6 +279,7 @@ impl LlmClient {
 
     fn post_chat(
         &self,
+        operation: &'static str,
         system_prompt: &str,
         user_prompt: &str,
         max_tokens: u32,
@@ -331,31 +332,39 @@ impl LlmClient {
             req = req.set("Authorization", &format!("Bearer {key}"));
         }
 
+        let mut trace = crate::diagnostics::Request::new(operation);
         let resp = req
             .send_json(body)
+            .inspect_err(|e| trace.error(e))
             .map_err(|e| format!("LLM request failed: {e}"))?;
 
         if is_ollama_native {
             let parsed: OllamaChatResponse = resp
                 .into_json()
+                .inspect_err(|e| trace.body_error(e))
                 .map_err(|e| format!("Ollama response JSON parse failed: {e}"))?;
+            trace.complete(&parsed.message.content);
             Ok(parsed.message.content)
         } else {
             let parsed: OpenAiChatResponse = resp
                 .into_json()
+                .inspect_err(|e| trace.body_error(e))
                 .map_err(|e| format!("OpenAI response JSON parse failed: {e}"))?;
-            Ok(parsed
+            let content = parsed
                 .choices
                 .into_iter()
                 .next()
                 .map(|c| c.message.content)
-                .unwrap_or_default())
+                .unwrap_or_default();
+            trace.complete(&content);
+            Ok(content)
         }
     }
 
     /// Converts the full romaji input into clause segments + optional extra homophone candidates.
     pub fn convert_segmented(
         &self,
+        operation: &'static str,
         context: &ContextSnapshot,
         raw_romaji: &str,
         hiragana: &str,
@@ -385,8 +394,13 @@ impl LlmClient {
         let user_prompt = parts.join(" ");
 
         let max_tokens = ((hiragana.chars().count() as u32) * 2 + 48).clamp(64, 256);
-        let raw_content =
-            self.post_chat(&system_prompt, &user_prompt, max_tokens, Some(&["\n\n"]))?;
+        let raw_content = self.post_chat(
+            operation,
+            &system_prompt,
+            &user_prompt,
+            max_tokens,
+            Some(&["\n\n"]),
+        )?;
         self.mark_warm();
         let parsed = parse_two_line_conversion(&raw_content, &parts);
         Ok((parsed, started.elapsed()))
@@ -412,7 +426,13 @@ impl LlmClient {
             format!(r#"after="{after}""#),
         ];
         let user_prompt = fields.join(" ");
-        let raw_content = self.post_chat(&system_prompt, &user_prompt, 48, Some(&["\n"]))?;
+        let raw_content = self.post_chat(
+            "alternatives",
+            &system_prompt,
+            &user_prompt,
+            48,
+            Some(&["\n"]),
+        )?;
         let alts = parse_pipe_segments(&raw_content, &fields);
         Ok((alts, started.elapsed()))
     }
@@ -420,6 +440,7 @@ impl LlmClient {
     /// Queries the ultra-fast `zenz-v3.2-small` kana-kanji model on port 8081 (~35-55ms over Tailscale).
     pub fn convert_zenz(
         &self,
+        operation: &'static str,
         context: &ContextSnapshot,
         katakana: &str,
     ) -> Option<(String, Duration)> {
@@ -441,9 +462,17 @@ impl LlmClient {
             "max_tokens": max_tokens
         });
 
-        let resp = self.agent.post(url).send_json(body).ok()?;
-        let parsed: CompletionResponse = resp.into_json().ok()?;
+        let mut trace = crate::diagnostics::Request::new(operation);
+        let resp = self
+            .agent
+            .post(url)
+            .send_json(body)
+            .inspect_err(|e| trace.error(e))
+            .ok()?;
+        let parsed: CompletionResponse =
+            resp.into_json().inspect_err(|e| trace.body_error(e)).ok()?;
         let text = parsed.choices.into_iter().next()?.text.trim().to_string();
+        trace.complete(&text);
         if text.is_empty() {
             None
         } else {
