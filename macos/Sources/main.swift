@@ -17,6 +17,7 @@ if let server = AiImeAppState.server {
         server: server,
         panelType: kIMKSingleColumnScrollingCandidatePanel
     )
+    AiImeAppState.sharedCandidates?.setSelectionKeys(CandidatePage.keyCodes)
 }
 
 application.run()

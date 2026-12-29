@@ -10,3 +10,5 @@ data/ai_ime.db
 data/ai_ime.db-shm
 data/ai_ime.db-wal
 *.old
+
+/data/lexicon.tsv

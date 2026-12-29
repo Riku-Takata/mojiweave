@@ -11,6 +11,10 @@ LAUNCH_AGENT="$HOME/Library/LaunchAgents/com.aiime.engine.plist"
 echo "[1/4] Building Rust ime-engine (release) for macOS..."
 cd "$ROOT_DIR"
 cargo build --release --locked -p ime-engine
+if [[ ! -s data/lexicon.tsv && ! -s "$RUNTIME_DIR/data/lexicon.tsv" && "${MOJIWEAVE_DOWNLOAD_LEXICON:-1}" == 1 ]]; then
+    echo "Building optional word and name index from EDRDG..."
+    python3 scripts/build_lexicon.py || echo "Dictionary unavailable. Continuing without it." >&2
+fi
 
 echo "[2/4] Building Swift InputMethodKit app bundle -> $APP_DIR"
 stage="$(mktemp -d)"
@@ -34,6 +38,10 @@ if [[ -f "$ROOT_DIR/ai-ime.local.json" && ! -f "$RUNTIME_DIR/ai-ime.local.json" 
     install -m 600 "$ROOT_DIR/ai-ime.local.json" "$RUNTIME_DIR/ai-ime.local.json"
 fi
 cp "$ROOT_DIR/data/emoticon.tsv" "$ROOT_DIR/data/emoji_data.tsv" "$RUNTIME_DIR/data/"
+
+if [[ -s data/lexicon.tsv ]]; then
+    install -m 644 data/lexicon.tsv "$RUNTIME_DIR/data/lexicon.tsv"
+fi
 
 cat > "$LAUNCH_AGENT" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
