@@ -316,8 +316,8 @@ fn is_consonant(b: u8) -> bool {
 
 fn match_table(s: &str) -> Option<(&'static str, usize)> {
     // 4-char sequences
-    if s.len() >= 4 {
-        let m = match &s[..4] {
+    if let Some(prefix) = s.get(..4) {
+        let m = match prefix {
             "ltsu" | "xtsu" => Some("っ"),
             _ => None,
         };
@@ -327,8 +327,8 @@ fn match_table(s: &str) -> Option<(&'static str, usize)> {
     }
 
     // 3-char sequences
-    if s.len() >= 3 {
-        let m = match &s[..3] {
+    if let Some(prefix) = s.get(..3) {
+        let m = match prefix {
             "kya" => Some("きゃ"), "kyi" => Some("きぃ"), "kyu" => Some("きゅ"), "kye" => Some("きぇ"), "kyo" => Some("きょ"),
             "gya" => Some("ぎゃ"), "gyi" => Some("ぎぃ"), "gyu" => Some("ぎゅ"), "gye" => Some("ぎぇ"), "gyo" => Some("ぎょ"),
             "sha" | "sya" => Some("しゃ"), "shi" => Some("し"), "syi" => Some("しぃ"), "shu" | "syu" => Some("しゅ"), "she" | "sye" => Some("しぇ"), "sho" | "syo" => Some("しょ"),
@@ -355,8 +355,8 @@ fn match_table(s: &str) -> Option<(&'static str, usize)> {
     }
 
     // 2-char sequences
-    if s.len() >= 2 {
-        let m = match &s[..2] {
+    if let Some(prefix) = s.get(..2) {
+        let m = match prefix {
             "ka" => Some("か"), "ki" => Some("き"), "ku" => Some("く"), "ke" => Some("け"), "ko" => Some("こ"),
             "ga" => Some("が"), "gi" => Some("ぎ"), "gu" => Some("ぐ"), "ge" => Some("げ"), "go" => Some("ご"),
             "sa" => Some("さ"), "si" => Some("し"), "su" => Some("す"), "se" => Some("せ"), "so" => Some("そ"),
@@ -384,7 +384,7 @@ fn match_table(s: &str) -> Option<(&'static str, usize)> {
     }
 
     // 1-char sequences (includes JIS Japanese punctuation & brackets)
-    let m = match &s[..1] {
+    let m = match s.get(..1)? {
         "a" => Some("あ"),
         "i" => Some("い"),
         "u" => Some("う"),
@@ -407,6 +407,12 @@ fn match_table(s: &str) -> Option<(&'static str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_width_punctuation_respects_utf8_boundaries() {
+        assert_eq!(romaji_to_hiragana("a！?"), "あ！？");
+        assert_eq!(romaji_to_hiragana_live("ka？!"), "か？！");
+    }
 
     #[test]
     fn converts_basic_romaji() {
