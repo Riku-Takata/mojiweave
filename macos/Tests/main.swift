@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 // Run by cargo test on macOS with an isolated Rust engine and socket.
@@ -40,6 +41,34 @@ precondition(page.clauseHeader == "文節 1/2")
 precondition(page.selectionKey(forRow: 1) == 0x32)
 precondition(page.selectionKey(forRow: 3) == nil)
 precondition(CandidatePage(candidates: choices, selected: 10).rows.isEmpty)
+
+let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+let panelSize = CGSize(width: 220, height: 180)
+// Default: placed above the caret
+let above = CandidatePage.panelOrigin(
+    for: panelSize,
+    near: CGRect(x: 300, y: 200, width: 2, height: 20),
+    fallbackPoint: CGPoint(x: 500, y: 500),
+    in: screen
+)
+precondition(above == CGPoint(x: 300, y: 226))
+// Near top of screen: flips below the caret
+let below = CandidatePage.panelOrigin(
+    for: panelSize,
+    near: CGRect(x: 300, y: 800, width: 2, height: 20),
+    fallbackPoint: CGPoint(x: 500, y: 500),
+    in: screen
+)
+precondition(below == CGPoint(x: 300, y: 614))
+// Invalid (0, 0, 0, 18) caret rect must NOT pin to bottom-left; falls back above cursor
+precondition(!CandidatePage.isValidCaretRect(CGRect(x: 0, y: 0, width: 0, height: 18)))
+let fallback = CandidatePage.panelOrigin(
+    for: panelSize,
+    near: CGRect(x: 0, y: 0, width: 0, height: 18),
+    fallbackPoint: CGPoint(x: 600, y: 400),
+    in: screen
+)
+precondition(fallback == CGPoint(x: 600, y: 424))
 
 for ch in "hennkannya" {
     _ = key(Int(ch.uppercased().utf8.first!), String(ch))

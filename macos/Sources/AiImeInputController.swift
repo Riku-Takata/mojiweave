@@ -27,14 +27,33 @@ final class AiImeInputController: IMKInputController {
     }
 
     private func caretRect(for textClient: IMKTextInput) -> NSRect {
-        var rect = NSRect.zero
+        let marked = textClient.markedRange()
         let sel = textClient.selectedRange()
-        let index = sel.location == NSNotFound ? 0 : sel.location
-        _ = textClient.attributes(forCharacterIndex: index, lineHeightRectangle: &rect)
-        if rect.origin == .zero && rect.size == .zero {
-            rect = textClient.firstRect(forCharacterRange: NSRange(location: index, length: 0), actualRange: nil)
+        let candidates: [Int] = [
+            marked.location != NSNotFound ? marked.location : nil,
+            sel.location != NSNotFound ? sel.location : nil,
+            0
+        ].compactMap { $0 }
+
+        for index in candidates {
+            let rect = textClient.firstRect(
+                forCharacterRange: NSRange(location: index, length: 0),
+                actualRange: nil
+            )
+            if CandidatePage.isValidCaretRect(rect) {
+                return rect
+            }
         }
-        return rect
+
+        for index in candidates {
+            var rect = NSRect.zero
+            _ = textClient.attributes(forCharacterIndex: index, lineHeightRectangle: &rect)
+            if CandidatePage.isValidCaretRect(rect) {
+                return rect
+            }
+        }
+
+        return .zero
     }
 
     private func updatePanel(_ update: [String: Any], textClient: IMKTextInput) {
