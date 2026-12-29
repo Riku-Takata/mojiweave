@@ -75,6 +75,15 @@ fn main() {
                 }
                 return;
             }
+            "--report" => {
+                let llm_cfg = LlmConfig::from_env();
+                let sync_cfg = SyncConfig::from_env();
+                print!(
+                    "{}",
+                    diagnostics::build_issue_report(&paths::app_root_dir(), &llm_cfg, &sync_cfg)
+                );
+                return;
+            }
             "--sync-server" => {
                 let mut bind = std::env::var("AI_IME_SYNC_BIND")
                     .ok()
