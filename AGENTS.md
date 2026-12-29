@@ -9,6 +9,19 @@ This repository is designed for engineers who inspect, customize, and troublesho
 - `crates/ime-tip/`: Windows TSF COM DLL frontend (Rust)
 - `macos/Sources/`: macOS InputMethodKit frontend (`AiImeInputController.swift`, `CandidatePanel.swift`, `CandidatePage.swift`, `UnixSocketClient.swift`)
 
+## Multi-Device Development & Sync Protocol
+
+Because MojiWeave is actively developed from both macOS and Windows machines, always keep the repository synced before starting work:
+
+1. **Before starting any code change**:
+   - Run `git fetch origin` and check `git status -sb`.
+   - If you are on a clean `main` branch, run `git pull --ff-only origin main` before branching or editing.
+   - Never start new work directly on a stale `main`; create a short-lived feature/fix branch and merge via PR after CI passes.
+2. **Background Auto-Sync (Optional)**:
+   - **Windows**: `scripts/auto-sync.ps1` (registered via `scripts/install-auto-sync.ps1`)
+   - **macOS**: `macos/auto-sync.sh` (registered via `macos/install-auto-sync.sh`)
+   - Both scripts only fast-forward when on a clean `main` branch (they skip automatically if a feature branch is checked out or there are uncommitted changes) and rebuild/restart `ime-engine` only when relevant source files changed.
+
 ## Filing Bug Reports / Issues on Behalf of a User
 
 When a user reports a runtime error, UI glitch, or conversion bug and asks you to report it to the upstream repository (`Riku-Takata/mojiweave`), follow this protocol:

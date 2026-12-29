@@ -233,6 +233,26 @@ tailscale serve --bg --https=8082 http://127.0.0.1:8082
 
 ---
 
+## Mac / Windows リポジトリの自動最新化（Auto-Sync）
+
+Mac・Windows 双方で開発を行う場合、`main` ブランチがクリーンな状態のときだけ 5 分ごとに `origin/main` を fast-forward 取得し、変更があった場合のみ自動で再ビルド・エンジン再起動を行うスクリプトを用意しています。作業ブランチ滞在中や未コミット変更がある間は自動でスキップされます。
+
+- **Windows（タスクスケジューラ登録 / 解除）**:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\install-auto-sync.ps1
+  # 解除: powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-auto-sync.ps1
+  ```
+  - ログは `logs/auto-sync.log` に出力されます。`ime-engine.exe` はステージング先（`target/auto-sync-staging`）で事前ビルドしてから差し替えるため、再起動による停止は最小限です。
+- **macOS（LaunchAgent 登録 / 解除）**:
+  ```bash
+  chmod +x ./macos/auto-sync.sh ./macos/install-auto-sync.sh ./macos/uninstall-auto-sync.sh
+  ./macos/install-auto-sync.sh
+  # 解除: ./macos/uninstall-auto-sync.sh
+  ```
+  - ログは `~/Library/Application Support/MojiWeave/logs/auto-sync.log` に出力されます。
+
+---
+
 ## 不具合報告（GitHub Issues）
 
 動作エラーや不具合を見つけた場合は、[GitHub Issues](https://github.com/Riku-Takata/mojiweave/issues) からご報告ください。
