@@ -1,0 +1,127 @@
+# Safely keep a clean `main` checkout synced with `origin/main` and rebuild `ime-engine`
+# with minimal downtime when engine sources change.
+param(
+    [string]$Branch = "main",
+    [switch]$NoBuild
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+$logDir = Join-Path $root "logs"
+$logFile = Join-Path $logDir "auto-sync.log"
+$prevLogFile = Join-Path $logDir "auto-sync.previous.log"
+$lockFile = Join-Path $logDir "auto-sync.lock"
+
+New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+
+function Write-SyncLog {
+    param([string]$Message)
+    if ((Test-Path $logFile) -and ((Get-Item $logFile).Length -gt 262144)) {
+        Move-Item -Path $logFile -Destination $prevLogFile -Force
+    }
+    $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    Add-Content -Path $logFile -Value "[$ts] $Message" -Encoding UTF8
+}
+
+# Prevent overlapping runs; reclaim stale locks older than 30 minutes.
+if (Test-Path $lockFile) {
+    $age = (Get-Date) - (Get-Item $lockFile).LastWriteTime
+    if ($age.TotalMinutes -lt 30) {
+        exit 0
+    }
+    Remove-Item -Path $lockFile -Force -ErrorAction SilentlyContinue
+}
+
+try {
+    Set-Content -Path $lockFile -Value "$PID" -Encoding ASCII
+
+    Push-Location $root
+    try {
+        $currentBranch = (& git rev-parse --abbrev-ref HEAD 2>$null).Trim()
+        if ($LASTEXITCODE -ne 0 -or $currentBranch -ne $Branch) {
+            exit 0
+        }
+
+        $dirty = & git status --porcelain 2>$null
+        if ($LASTEXITCODE -ne 0 -or ($dirty -and $dirty.Count -gt 0)) {
+            exit 0
+        }
+
+        & git fetch --quiet origin $Branch 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            Write-SyncLog "WARN: git fetch origin $Branch failed (offline or auth error)."
+            exit 0
+        }
+
+        $localHead = (& git rev-parse HEAD).Trim()
+        $remoteHead = (& git rev-parse "origin/$Branch").Trim()
+        if ($localHead -eq $remoteHead) {
+            exit 0
+        }
+
+        & git merge-base --is-ancestor $localHead $remoteHead 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            Write-SyncLog "SKIP: local $Branch ($localHead) has diverged from origin/$Branch ($remoteHead)."
+            exit 0
+        }
+
+        $changedFiles = & git diff --name-only "$localHead..$remoteHead"
+        & git pull --ff-only --quiet origin $Branch
+        if ($LASTEXITCODE -ne 0) {
+            Write-SyncLog "ERROR: git pull --ff-only failed ($localHead -> $remoteHead)."
+            exit 1
+        }
+
+        Write-SyncLog "UPDATED: $localHead -> $remoteHead ($($changedFiles.Count) files)"
+
+        if ($NoBuild) {
+            exit 0
+        }
+
+        $needsEngineRebuild = $false
+        $tipChanged = $false
+        foreach ($f in $changedFiles) {
+            if ($f -match '^(crates/ime-engine/|crates/protocol/|Cargo\.toml$|Cargo\.lock$)') {
+                $needsEngineRebuild = $true
+            }
+            if ($f -match '^crates/ime-tip/') {
+                $tipChanged = $true
+            }
+        }
+
+        if ($tipChanged) {
+            Write-SyncLog "NOTICE: crates/ime-tip changed; rebuild ai_ime_tip.dll and re-register manually when convenient."
+        }
+
+        if ($needsEngineRebuild) {
+            Write-SyncLog "BUILD: building ime-engine in staging target dir..."
+            $stagingTarget = Join-Path $root "target\auto-sync-staging"
+            $buildOut = & cargo build --release --locked -p ime-engine --target-dir $stagingTarget 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                $tail = ($buildOut | Select-Object -Last 10) -join " | "
+                Write-SyncLog "ERROR: cargo build failed: $tail"
+                exit 1
+            }
+
+            $stagedExe = Join-Path $stagingTarget "release\ime-engine.exe"
+            $releaseDir = Join-Path $root "target\release"
+            $releaseExe = Join-Path $releaseDir "ime-engine.exe"
+            New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
+
+            $wasRunning = @(Get-Process -Name "ime-engine" -ErrorAction SilentlyContinue).Count -gt 0
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "stop-engine.ps1") | Out-Null
+            Start-Sleep -Milliseconds 300
+            Copy-Item -Path $stagedExe -Destination $releaseExe -Force
+            if ($wasRunning) {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "start-engine.ps1") | Out-Null
+                Write-SyncLog "RESTARTED: ime-engine.exe updated and restarted."
+            } else {
+                Write-SyncLog "BUILT: ime-engine.exe updated (engine was not running)."
+            }
+        }
+    } finally {
+        Pop-Location
+    }
+} finally {
+    Remove-Item -Path $lockFile -Force -ErrorAction SilentlyContinue
+}
