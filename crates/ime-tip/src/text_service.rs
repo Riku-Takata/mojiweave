@@ -9,8 +9,8 @@ use windows::Win32::Foundation::{BOOL, E_INVALIDARG, FALSE, HMODULE, LPARAM, MAX
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardState, ToUnicode, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT,
-    VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, GetKeyboardState, ToUnicode, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
+    VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::TextServices::{
     CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfComposition,
@@ -220,6 +220,7 @@ impl TextService {
             matches!(
                 vkey,
                 x if x == VK_BACK.0
+                    || (shift && x == VK_DELETE.0)
                     || x == VK_RETURN.0
                     || x == VK_ESCAPE.0
                     || x == VK_SPACE.0

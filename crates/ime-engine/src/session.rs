@@ -28,6 +28,7 @@ const VK_LEFT: u16 = 0x25;
 const VK_UP: u16 = 0x26;
 const VK_RIGHT: u16 = 0x27;
 const VK_DOWN: u16 = 0x28;
+const VK_DELETE: u16 = 0x2E;
 
 #[derive(Debug, Clone)]
 struct ClauseState {
@@ -53,8 +54,20 @@ impl ClauseState {
     }
 
     fn push_unique(&mut self, text: String, label: CandidateKind) {
+        self.push_unique_with_flag(text, label, false);
+    }
+
+    fn push_unique_learned(&mut self, text: String, label: CandidateKind) {
+        self.push_unique_with_flag(text, label, true);
+    }
+
+    fn push_unique_with_flag(&mut self, text: String, label: CandidateKind, learned: bool) {
         if !text.is_empty() && !self.candidates.iter().any(|c| c.text == text) {
-            self.candidates.push(Candidate { text, label });
+            self.candidates.push(Candidate {
+                text,
+                label,
+                learned,
+            });
         }
     }
 }
@@ -474,6 +487,14 @@ impl EngineCore {
                 }
                 EngineResponse::PassThrough
             }
+            EngineRequest::DeleteLearnedCandidate {
+                session_id,
+                candidate_index,
+            } => {
+                let mut map = self.sessions.lock().unwrap();
+                let st = map.entry(session_id).or_default();
+                self.delete_learned_candidate_locked(session_id, st, Some(candidate_index))
+            }
             EngineRequest::FocusChanged {
                 session_id,
                 focused,
@@ -750,6 +771,9 @@ impl EngineCore {
             }
 
             match vkey {
+                VK_BACK | VK_DELETE if shift => {
+                    return self.delete_learned_candidate_locked(session_id, st, None);
+                }
                 VK_LEFT => {
                     if !st.clauses.is_empty() && st.active_clause > 0 {
                         st.active_clause -= 1;
@@ -1008,11 +1032,79 @@ impl EngineCore {
         EngineResponse::PassThrough
     }
 
+    fn delete_learned_candidate_locked(
+        &self,
+        session_id: u64,
+        st: &mut SessionState,
+        target_index: Option<usize>,
+    ) -> EngineResponse {
+        if !st.converting {
+            return EngineResponse::PassThrough;
+        }
+        let Some(clause) = st.clauses.get_mut(st.active_clause) else {
+            return EngineResponse::PassThrough;
+        };
+        let idx = target_index.unwrap_or(clause.selected_index);
+        let Some(candidate) = clause.candidates.get(idx) else {
+            return EngineResponse::PassThrough;
+        };
+
+        let text = candidate.text.clone();
+        if self.profiler.delete_entry(&st.raw_buffer, &text) {
+            let cache_key = Self::cache_key(&st.last_context, &st.raw_buffer);
+            if let Ok(mut cache) = self.conversion_cache.lock() {
+                cache.remove(&cache_key);
+            }
+            self.clear_live_cache(session_id);
+            if let Some(sync) = &self.sync {
+                sync.notify_activity();
+            }
+
+            if clause.candidates.len() == 1 {
+                let fallback = romaji_to_hiragana(&st.raw_buffer);
+                if !fallback.is_empty() && fallback != text {
+                    clause.push_unique(fallback, CandidateKind::Hiragana);
+                } else {
+                    clause.push_unique(st.raw_buffer.clone(), CandidateKind::RawAscii);
+                }
+            }
+            if clause.candidates.len() > 1 {
+                clause.candidates.remove(idx);
+                if idx < clause.selected_index {
+                    clause.selected_index -= 1;
+                } else if clause.selected_index >= clause.candidates.len() {
+                    clause.selected_index = clause.candidates.len() - 1;
+                }
+            } else if let Some(only) = clause.candidates.first_mut() {
+                only.learned = false;
+            }
+        }
+
+        let display_text = st.full_display_text();
+        let (candidates, selected_index) = st.active_candidates();
+        let header = st.clause_header();
+        let active_clause_utf16 = st.active_clause_utf16();
+        self.ui.show(
+            candidates.clone(),
+            selected_index,
+            st.caret_rect,
+            header.clone(),
+        );
+        EngineResponse::UpdateComposition {
+            display_text,
+            candidates,
+            selected_index,
+            clause_header: header,
+            active_clause_utf16,
+        }
+    }
+
     fn name_clauses(&self, reading: &str) -> Vec<ClauseState> {
         fn clause(values: Vec<&str>) -> ClauseState {
             let mut result = ClauseState::new(Candidate {
                 text: values[0].into(),
                 label: CandidateKind::Kanji,
+                learned: false,
             });
             for text in values.into_iter().skip(1) {
                 result.push_unique(text.into(), CandidateKind::Kanji);
@@ -1047,6 +1139,7 @@ impl EngineCore {
             let mut clause = ClauseState::new(Candidate {
                 text: private_hits[0].clone(),
                 label: CandidateKind::AiBest,
+                learned: false,
             });
             for v in private_hits.into_iter().skip(1) {
                 clause.push_unique(v, CandidateKind::AiBest);
@@ -1063,6 +1156,7 @@ impl EngineCore {
             let mut clause = ClauseState::new(Candidate {
                 text: raw.to_string(),
                 label: CandidateKind::RawAscii,
+                learned: false,
             });
             clause.fetched_alts = true;
             return vec![clause];
@@ -1148,6 +1242,7 @@ impl EngineCore {
             let mut clause = ClauseState::new(Candidate {
                 text: canon.to_string(),
                 label: CandidateKind::AiBest,
+                learned: false,
             });
             for seg in segments {
                 clause.push_unique(seg, CandidateKind::AiBest);
@@ -1181,6 +1276,7 @@ impl EngineCore {
                     ClauseState::new(Candidate {
                         text,
                         label: CandidateKind::AiBest,
+                        learned: false,
                     })
                 })
                 .collect();
@@ -1192,7 +1288,7 @@ impl EngineCore {
             fetched_alts: true,
         };
         for text in exact_learned {
-            clause.push_unique(text, CandidateKind::AiBest);
+            clause.push_unique_learned(text, CandidateKind::AiBest);
         }
         for person in people {
             clause.push_unique(person.into(), CandidateKind::Kanji);
@@ -1660,6 +1756,88 @@ mod tests {
         assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "カナ");
         assert_eq!(display(send_vk(&core, 1, VK_UP)), "かな");
         assert_eq!(display(send_vk(&core, 1, VK_UP)), "kana");
+    }
+
+    #[test]
+    fn shift_backspace_and_delete_request_remove_learned_candidates_from_popup() {
+        let (_dir, core, server) = offline_core();
+        core.profiler.record_commit(1, "yamada", "誤学習フレーズ");
+        core.profiler.record_commit(1, "yamada", "山田");
+
+        let reply = reply_once(server, "山田");
+        send_str(&core, 1, "yamada");
+        let EngineResponse::UpdateComposition {
+            candidates,
+            selected_index,
+            ..
+        } = send_vk(&core, 1, VK_SPACE)
+        else {
+            panic!("expected UpdateComposition");
+        };
+        reply.join().unwrap();
+
+        assert_eq!(selected_index, 0);
+        assert!(candidates.iter().any(|c| c.text == "誤学習フレーズ" && c.learned));
+        assert!(candidates.iter().any(|c| c.text == "山田" && c.learned));
+        assert!(candidates.iter().any(|c| c.text == "やまだ" && !c.learned));
+
+        // Delete the non-selected or specific learned candidate via DeleteLearnedCandidate
+        let bogus_idx = candidates
+            .iter()
+            .position(|c| c.text == "誤学習フレーズ")
+            .unwrap();
+        let EngineResponse::UpdateComposition {
+            candidates: after_click,
+            ..
+        } = core.handle(EngineRequest::DeleteLearnedCandidate {
+            session_id: 1,
+            candidate_index: bogus_idx,
+        })
+        else {
+            panic!("expected UpdateComposition after DeleteLearnedCandidate");
+        };
+        assert!(!after_click.iter().any(|c| c.text == "誤学習フレーズ"));
+        assert!(!core
+            .profiler
+            .lookup_exact("yamada", &crate::snippets::PrivateValues::default())
+            .contains(&"誤学習フレーズ".to_string()));
+
+        // Now delete the currently selected learned candidate ("山田") via Shift+Backspace
+        let EngineResponse::UpdateComposition {
+            candidates: after_shift_bs,
+            ..
+        } = core.handle(EngineRequest::KeyDown {
+            session_id: 1,
+            vkey: VK_BACK,
+            ch: None,
+            shift: true,
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot::default(),
+        })
+        else {
+            panic!("expected UpdateComposition after Shift+Backspace");
+        };
+        assert!(!after_shift_bs.iter().any(|c| c.text == "山田"));
+
+        // Pressing Shift+Backspace on a non-learned candidate ("やまだ") is a safe no-op
+        let before_len = after_shift_bs.len();
+        let EngineResponse::UpdateComposition {
+            candidates: after_noop,
+            ..
+        } = core.handle(EngineRequest::KeyDown {
+            session_id: 1,
+            vkey: VK_BACK,
+            ch: None,
+            shift: true,
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot::default(),
+        })
+        else {
+            panic!("expected UpdateComposition no-op on non-learned candidate");
+        };
+        assert_eq!(after_noop.len(), before_len);
     }
 
     #[cfg(target_os = "macos")]

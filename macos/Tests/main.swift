@@ -33,13 +33,19 @@ precondition(commit?["text"] as? String == "か")
 precondition(client.send(["Reset": ["session_id": session]])?["Cancel"] != nil)
 
 let choices = (0..<10).map { "候補\($0)" }
-let page = CandidatePage(candidates: choices, selected: 8, clauseHeader: "文節 1/2")
+let learnedFlags = (0..<10).map { $0 == 8 }
+let page = CandidatePage(candidates: choices, selected: 8, clauseHeader: "文節 1/2", learned: learnedFlags)
 precondition(page.rows.count == 3 && page.selectedRow == 1)
 precondition(page.rows == ["候補7", "候補8", "候補9"])
 precondition(page.pageNumber == 2 && page.pageCount == 2)
 precondition(page.clauseHeader == "文節 1/2")
 precondition(page.selectionKey(forRow: 1) == 0x32)
 precondition(page.selectionKey(forRow: 3) == nil)
+precondition(page.globalIndex(forRow: 1) == 8)
+precondition(page.globalIndex(forRow: 3) == nil)
+precondition(!page.isLearnedRow(0) && page.isLearnedRow(1) && !page.isLearnedRow(2))
+let deleteRect = CandidatePage.deleteButtonRect(in: CGRect(x: 6, y: 30, width: 200, height: 26))
+precondition(deleteRect.maxX <= 206 && deleteRect.minX > 170 && deleteRect.width == CandidatePage.deleteButtonSize)
 precondition(CandidatePage(candidates: choices, selected: 10).rows.isEmpty)
 
 let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)

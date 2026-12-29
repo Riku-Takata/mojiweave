@@ -10,12 +10,18 @@ use crate::snippets::PrivateValues;
 const MAX_PROMPT_ENTRIES: usize = 40;
 const SPLIT_COMMIT_WINDOW: Duration = Duration::from_secs(12);
 
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LearnedEntry {
     pub raw: String,
     pub text: String,
     pub count: u32,
     pub updated_epoch_secs: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deleted_epoch_secs: u64,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub device_counts: HashMap<String, u32>,
 }
@@ -27,6 +33,8 @@ pub struct SyncProfileEntry {
     pub text: String,
     pub count: u32,
     pub updated_epoch_secs: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deleted_epoch_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -36,9 +44,16 @@ pub struct RemoteProfileEntry {
     pub text: String,
     pub count: u32,
     pub updated_epoch_secs: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deleted_epoch_secs: u64,
 }
 
 impl LearnedEntry {
+    fn is_active(&self) -> bool {
+        self.count > 0
+            && (self.deleted_epoch_secs == 0 || self.updated_epoch_secs > self.deleted_epoch_secs)
+    }
+
     fn is_shareable(&self, private: &PrivateValues) -> bool {
         // Older conversions could include an echoed application field.
         let echoed_app = self.text.starts_with("app=\"") && !self.raw.starts_with("app=");
@@ -190,11 +205,37 @@ impl UserProfiler {
         }
     }
 
+    /// Marks a learned `(raw_romaji, text)` entry as deleted using a tombstone timestamp so it
+    /// disappears immediately locally and does not resurrect on multi-device sync.
+    /// Returns `true` if an active entry was found and deleted.
+    pub fn delete_entry(&self, raw_romaji: &str, text: &str) -> bool {
+        let raw = raw_romaji.trim().to_ascii_lowercase();
+        let text = text.trim();
+        if raw.is_empty() || text.is_empty() {
+            return false;
+        }
+        let now_secs = current_epoch_secs();
+        let key = make_key(&raw, text);
+        let mut deleted = false;
+        if let Ok(mut map) = self.entries.lock() {
+            if let Some(entry) = map.get_mut(&key) {
+                if entry.is_active() {
+                    entry.deleted_epoch_secs = now_secs
+                        .max(entry.updated_epoch_secs)
+                        .max(entry.deleted_epoch_secs)
+                        .max(1);
+                    deleted = true;
+                }
+            }
+        }
+        if deleted {
+            self.save_best_effort();
+        }
+        deleted
+    }
+
     fn upsert_entry(&self, raw: &str, text: &str, delta: u32) {
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now_secs = current_epoch_secs();
         let key = make_key(raw, text);
         if let Ok(mut map) = self.entries.lock() {
             let entry = map.entry(key).or_insert_with(|| LearnedEntry {
@@ -202,6 +243,7 @@ impl UserProfiler {
                 text: text.to_string(),
                 count: 0,
                 updated_epoch_secs: now_secs,
+                deleted_epoch_secs: 0,
                 device_counts: HashMap::new(),
             });
             let local = entry
@@ -213,11 +255,16 @@ impl UserProfiler {
                 .device_counts
                 .values()
                 .fold(0u32, |acc, &v| acc.saturating_add(v));
-            entry.updated_epoch_secs = now_secs;
+            let effective_now = if entry.deleted_epoch_secs > 0 {
+                now_secs.max(entry.deleted_epoch_secs.saturating_add(1))
+            } else {
+                now_secs
+            };
+            entry.updated_epoch_secs = entry.updated_epoch_secs.max(effective_now);
         }
     }
 
-    /// Exports local-device shareable entries updated at or after `since_epoch_secs`.
+    /// Exports local-device shareable entries (including tombstones) updated at or after `since_epoch_secs`.
     pub fn export_local_for_sync(
         &self,
         private: &PrivateValues,
@@ -227,10 +274,13 @@ impl UserProfiler {
             return vec![];
         };
         map.values()
-            .filter(|e| e.updated_epoch_secs >= since_epoch_secs && e.is_shareable(private))
+            .filter(|e| {
+                e.updated_epoch_secs.max(e.deleted_epoch_secs) >= since_epoch_secs
+                    && e.is_shareable(private)
+            })
             .filter_map(|e| {
                 let local_count = e.device_counts.get(&self.device_id).copied().unwrap_or(0);
-                if local_count == 0 {
+                if local_count == 0 && e.deleted_epoch_secs == 0 {
                     return None;
                 }
                 Some(SyncProfileEntry {
@@ -238,12 +288,14 @@ impl UserProfiler {
                     text: e.text.clone(),
                     count: local_count,
                     updated_epoch_secs: e.updated_epoch_secs,
+                    deleted_epoch_secs: e.deleted_epoch_secs,
                 })
             })
             .collect()
     }
 
-    /// Merges remote device counts using a monotonic G-Counter CRDT so offline edits never conflict.
+    /// Merges remote device counts and tombstones using a monotonic CRDT so offline edits and
+    /// deletions never conflict or resurrect stale entries.
     pub fn merge_remote_entries(
         &self,
         remote: &[RemoteProfileEntry],
@@ -256,7 +308,7 @@ impl UserProfiler {
                     || item.device_id == self.device_id
                     || item.raw.trim().is_empty()
                     || item.text.trim().is_empty()
-                    || item.count == 0
+                    || (item.count == 0 && item.deleted_epoch_secs == 0)
                 {
                     continue;
                 }
@@ -267,6 +319,7 @@ impl UserProfiler {
                     text: text.clone(),
                     count: item.count,
                     updated_epoch_secs: item.updated_epoch_secs,
+                    deleted_epoch_secs: item.deleted_epoch_secs,
                     device_counts: HashMap::new(),
                 };
                 if !candidate.is_shareable(private) {
@@ -278,18 +331,26 @@ impl UserProfiler {
                     text,
                     count: 0,
                     updated_epoch_secs: item.updated_epoch_secs,
+                    deleted_epoch_secs: 0,
                     device_counts: HashMap::new(),
                 });
-                let slot = entry
-                    .device_counts
-                    .entry(item.device_id.clone())
-                    .or_insert(0);
-                if item.count > *slot {
-                    *slot = item.count;
-                    changed += 1;
+                if item.count > 0 {
+                    let slot = entry
+                        .device_counts
+                        .entry(item.device_id.clone())
+                        .or_insert(0);
+                    if item.count > *slot {
+                        *slot = item.count;
+                        changed += 1;
+                    }
                 }
                 if item.updated_epoch_secs > entry.updated_epoch_secs {
                     entry.updated_epoch_secs = item.updated_epoch_secs;
+                    changed += 1;
+                }
+                if item.deleted_epoch_secs > entry.deleted_epoch_secs {
+                    entry.deleted_epoch_secs = item.deleted_epoch_secs;
+                    changed += 1;
                 }
                 entry.count = entry
                     .device_counts
@@ -311,7 +372,7 @@ impl UserProfiler {
         };
         let mut matches: Vec<&LearnedEntry> = map
             .values()
-            .filter(|e| e.raw == target && e.is_shareable(private))
+            .filter(|e| e.raw == target && e.is_active() && e.is_shareable(private))
             .collect();
         matches.sort_by(|a, b| {
             b.count
@@ -332,8 +393,10 @@ impl UserProfiler {
             return String::new();
         };
         // Older versions learned private expansions. Never send these back to a model.
-        let mut list: Vec<&LearnedEntry> =
-            map.values().filter(|e| e.is_shareable(private)).collect();
+        let mut list: Vec<&LearnedEntry> = map
+            .values()
+            .filter(|e| e.is_active() && e.is_shareable(private))
+            .collect();
         if list.is_empty() {
             return String::new();
         }
@@ -365,6 +428,13 @@ impl UserProfiler {
 
 fn make_key(raw: &str, text: &str) -> String {
     format!("{raw}\0{text}")
+}
+
+fn current_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn default_device_id() -> String {
@@ -445,6 +515,7 @@ mod tests {
                 text: "Rust".to_string(),
                 count: 5,
                 updated_epoch_secs: 200,
+                deleted_epoch_secs: 0,
             },
             // Own device ID is ignored during remote merge
             RemoteProfileEntry {
@@ -453,6 +524,7 @@ mod tests {
                 text: "Rust".to_string(),
                 count: 99,
                 updated_epoch_secs: 999,
+                deleted_epoch_secs: 0,
             },
         ];
 
@@ -465,5 +537,74 @@ mod tests {
         assert_eq!(exported[0].count, 2); // local count only, not merged sum
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn delete_entry_tombstone_persists_syncs_and_allows_relearning() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai_ime_profile_tombstone_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mac_path = dir.join("mac_profile.json");
+        let win_path = dir.join("win_profile.json");
+        let private = PrivateValues::default();
+
+        let mac = UserProfiler::load_from_with_device(mac_path.clone(), "mac".to_string());
+        let win = UserProfiler::load_from_with_device(win_path.clone(), "windows".to_string());
+
+        // Both devices learned a bogus entry
+        mac.record_commit(1, "yamada", "関係ない文言");
+        win.record_commit(1, "yamada", "関係ない文言");
+        assert_eq!(mac.lookup_exact("yamada", &private), vec!["関係ない文言"]);
+
+        // Delete on Mac -> immediately hidden and persisted across reload
+        assert!(mac.delete_entry("yamada", "関係ない文言"));
+        assert!(!mac.delete_entry("yamada", "関係ない文言"));
+        assert!(mac.lookup_exact("yamada", &private).is_empty());
+        assert!(!mac.format_for_prompt(&private).contains("関係ない文言"));
+
+        let mac_reloaded = UserProfiler::load_from_with_device(mac_path.clone(), "mac".to_string());
+        assert!(mac_reloaded.lookup_exact("yamada", &private).is_empty());
+
+        // Export tombstone from Mac and merge into Windows -> suppressed on Windows too
+        let exported = mac_reloaded.export_local_for_sync(&private, 0);
+        assert_eq!(exported.len(), 1);
+        assert!(exported[0].deleted_epoch_secs > 0);
+        let remote_from_mac: Vec<RemoteProfileEntry> = exported
+            .into_iter()
+            .map(|e| RemoteProfileEntry {
+                device_id: "mac".to_string(),
+                raw: e.raw,
+                text: e.text,
+                count: e.count,
+                updated_epoch_secs: e.updated_epoch_secs,
+                deleted_epoch_secs: e.deleted_epoch_secs,
+            })
+            .collect();
+        assert!(win.merge_remote_entries(&remote_from_mac, &private) > 0);
+        assert!(win.lookup_exact("yamada", &private).is_empty());
+
+        // Stale count from Windows does NOT resurrect the deleted entry on Mac
+        let stale_win = vec![RemoteProfileEntry {
+            device_id: "windows".to_string(),
+            raw: "yamada".to_string(),
+            text: "関係ない文言".to_string(),
+            count: 5,
+            updated_epoch_secs: 100,
+            deleted_epoch_secs: 0,
+        }];
+        mac_reloaded.merge_remote_entries(&stale_win, &private);
+        assert!(mac_reloaded.lookup_exact("yamada", &private).is_empty());
+
+        // Explicitly committing the entry again cleanly resurrects it
+        mac_reloaded.record_commit(1, "yamada", "関係ない文言");
+        assert_eq!(
+            mac_reloaded.lookup_exact("yamada", &private),
+            vec!["関係ない文言"]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
