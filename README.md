@@ -20,7 +20,7 @@
 6. [環境構築（セットアップ）](#環境構築セットアップ)
 7. [マルチデバイス運用（Tailscale 同期ハブ & Auto-Sync）](#マルチデバイス運用tailscale-同期ハブ--auto-sync)
 8. [CLI ユーティリティ一覧](#cli-ユーティリティ一覧)
-9. [トラブルシューティング・不具合報告](#トラブルシューティング不具合報告)
+9. [Issue 報告・要望の出し方](#issue-報告要望の出し方)
 10. [リポジトリ構成・ライセンス](#リポジトリ構成ライセンス)
 
 ---
@@ -373,28 +373,39 @@ Mac・Windows 双方で開発・利用する場合、`main` ブランチがク�
 
 ---
 
-## トラブルシューティング・不具合報告
+## Issue 報告・要望の出し方
 
-### 不具合報告（GitHub Issues）
-動作エラーや変換不具合を見つけた場合は、[GitHub Issues](https://github.com/Riku-Takata/mojiweave/issues) からご報告ください。
+動作エラー・変換不具合・機能要望などは、[GitHub Issues](https://github.com/Riku-Takata/mojiweave/issues) から起票してください。
 
-- **AI エージェント経由で報告する場合（推奨）**: リポジトリ直下の [AGENTS.md](AGENTS.md) にプライバシー保護ルールと報告手順を定義しています。お使いのエージェントに「この不具合を `AGENTS.md` に従って Issue 報告して」と伝えるだけで、`ime-engine --report` 付きの安全な Issue を起票できます。
-- **手動で報告する場合**: `ime-engine --report` の出力を Issue に貼り付けてください（ホスト名・トークン・打鍵履歴は自動マスクされます）。
+### 1. AI エージェント経由で起票する（推奨）
+リポジトリ直下の [AGENTS.md](AGENTS.md) に、重複チェック・プライバシー保護ルール・診断情報の収集手順をまとめています。  
+お使いの AI エージェント（Antigravity / Codex / Claude Code 等）に **「この不具合を `AGENTS.md` に従って Issue 報告して」** と伝えるだけで、マスク済みの診断出力（`ime-engine --report`）と推定原因付きの安全な Issue を起票できます。
 
-### オプトイン詳細診断（Windows の青い円・変換失敗の調査）
-詳細診断ログ（`logs/diagnostics.jsonl`）は初期状態でオフです。Windows で待機カーソル（青い円）や変換失敗の原因を追跡したい場合、リポジトリ直下の PowerShell で以下を実行します（エンジンが再起動するため、先に入力を確定してください）。
+### 2. 手動で起票する
+1. **重複チェック**: 先に [Open Issues](https://github.com/Riku-Takata/mojiweave/issues?q=is%3Aissue+is%3Aopen) を確認し、同じ事象の Issue が既にあれば新規作成せずコメントで再現情報・環境を追記してください。
+2. **プライバシー保護済み診断の取得**: 以下のコマンドを実行し、出力をコピーします（ホスト名・トークン・打鍵履歴は自動でマスクされます）。
+   ```powershell
+   # Windows
+   .\target\release\ime-engine.exe --report
+   ```
+   ```bash
+   # macOS
+   "$HOME/Library/Application Support/MojiWeave/ime-engine" --report
+   ```
+3. **Issue フォームから投稿**: [New Issue](https://github.com/Riku-Takata/mojiweave/issues/new/choose) の **Bug Report / 不具合報告** テンプレートを開き、以下を記入して送信します。
+   - 現象と再現手順（利用アプリ名・OS・期待動作 vs 実際の動作）
+   - `ime-engine --report` の出力
 
-```powershell
-cargo build --release --locked -p ime-engine
-New-Item -ItemType Directory -Force logs
-New-Item -ItemType File -Force logs/diagnostics.enabled
-.\scripts\start-engine.ps1
-Get-Content logs/diagnostics.jsonl -Tail 30 -Wait
-```
+### 3. Issue に含めてはいけない情報（プライバシー注意）
+公開リポジトリのため、以下は **絶対に貼り付けない** でください。
+- `ai-ime.local.json`、`personal_snippets.json`、`user_profile.json`、`data/ai_ime.db` の内容
+- 生の `logs/ime-engine.log`（打鍵したローマ字や確定文が含まれます）
+- Tailscale ホスト名（`*.ts.net`）、プライベート IP、API キー、`sync_token`
+- 本名・メールアドレス・画面上の個人情報や機密テキスト
 
-- 表示終了は `Ctrl+C`、収集停止は `Remove-Item logs/diagnostics.enabled` 後に `.\scripts\start-engine.ps1` を再実行します（exe が上書きできない場合は先に `.\scripts\stop-engine.ps1` を実行）。
-- 記録内容: `started`（起動確認）、`cursor_start` / `cursor_end`（約 500ms 間隔の `appstarting` / `wait` 観測）、`processes`（直前約 5 秒間〜表示中の新規実行ファイル名・最大 32 件）、`request`（`segmented` / `zenz` / `alternatives` / `prefetch` / `live_zenz` / `warmup` の所要時間・結果・HTTP ステータス）、`conversion`（`kana_fallback` / `cache_hit`）。
-- 入力文・候補本文・ウィンドウタイトル・コマンドライン・URL・認証情報は保存されませんが、実行ファイル名が含まれるため共有前に確認してください。約 2 MiB ごとに `logs/diagnostics.previous.jsonl` へローテーションし、直近 2 世代を保持します。
+### 4. 修正反映のながれ
+- 修正 PR が `main` にマージされると、Auto-Sync を有効にしている端末は自動で最新化されます。
+- Windows で `crates/ime-tip/` が更新された場合のみ、`cargo build --release` 後に `ai_ime_tip.dll` の手動再登録（`regsvr32.exe`）を行ってください。
 
 ---
 
