@@ -201,6 +201,37 @@ chmod +x ./macos/build-and-install.sh
 
 ---
 
+## Mac / Windows 間の学習データ同期（Tailscale サブ機ハブ構成）
+
+外部クラウドを使わず、サブ機（GPU サーバー等）を同期ハブにして Mac と Windows の変換学習（`user_profile.json`）および LoRA / DPO 学習ログ（`commits` / `preferences`）を自動共有できます。
+
+- **変換学習（双方向）**: 端末別カウント（CRDT）でマージするため、オフライン復帰後も競合や二重計上が起きません。打鍵・変換はローカルメモリ参照のまま 0ms で動作します。
+- **学習ログ（端末 → サブ機集約）**: 各端末の SQLite から未送信分を冪等にサブ機の SQLite へ集約するため、サブ機上でそのまま `--export-sft` / `--export-dpo` して全端末分の LoRA を学習できます。
+- **プライバシー保護**: `personal_snippets.json` に登録された値は同期前に自動除外され、ネットワークへ送信されません。
+
+### 1. サブ機（ハブ）側で同期サーバーを起動
+```powershell
+# 例: ローカル 8082 番で起動し、Tailscale Serve 経由で HTTPS 公開
+.\target\release\ime-engine.exe --sync-server --bind 127.0.0.1:8082 --token "YOUR_SECRET_TOKEN"
+tailscale serve --bg --https=8082 http://127.0.0.1:8082
+```
+
+### 2. Mac / Windows 各端末の `ai-ime.local.json` に追記
+```json
+{
+  "llm_url": "https://<sub-host>.ts.net:11434/api/chat",
+  "llm_model": "gemma4:12b",
+  "zenz_url": "https://<sub-host>.ts.net:8081/v1/completions",
+  "timeout_ms": 8000,
+  "sync_url": "https://<sub-host>.ts.net:8082",
+  "sync_token": "YOUR_SECRET_TOKEN",
+  "device_id": "macbook-pro"
+}
+```
+※ `sync_url` を省略または `"off"` にすると同期は無効のまま動作します。環境変数（`AI_IME_SYNC_URL` / `AI_IME_SYNC_TOKEN` / `AI_IME_DEVICE_ID` / `AI_IME_SYNC_INTERVAL_SECS`）でも設定可能です。
+
+---
+
 ## ライセンス・謝辞
 
 - 本プロジェクトのソースコードは [MIT License](LICENSE) の下で公開しています。
