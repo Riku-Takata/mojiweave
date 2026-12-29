@@ -3,7 +3,7 @@ import InputMethodKit
 
 enum AiImeAppState {
     static var server: IMKServer?
-    static var sharedCandidates: IMKCandidates?
+    static var candidatePanel: CandidatePanel?
 }
 
 let application = NSApplication.shared
@@ -12,12 +12,6 @@ let connectionName = Bundle.main.infoDictionary?["InputMethodConnectionName"] as
     ?? "\(bundleIdentifier)_Connection"
 
 AiImeAppState.server = IMKServer(name: connectionName, bundleIdentifier: bundleIdentifier)
-if let server = AiImeAppState.server {
-    AiImeAppState.sharedCandidates = IMKCandidates(
-        server: server,
-        panelType: kIMKSingleColumnScrollingCandidatePanel
-    )
-    AiImeAppState.sharedCandidates?.setSelectionKeys(CandidatePage.keyCodes)
-}
+AiImeAppState.candidatePanel = CandidatePanel()
 
 application.run()

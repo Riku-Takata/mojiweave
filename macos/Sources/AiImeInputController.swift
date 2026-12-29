@@ -9,7 +9,6 @@ final class AiImeInputController: IMKInputController {
 
     private var composing = false
     private var page = CandidatePage()
-    private var updatingPanel = false
 
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         let pid = UInt64(ProcessInfo.processInfo.processIdentifier)
@@ -23,59 +22,39 @@ final class AiImeInputController: IMKInputController {
         _ = ipc.send(["Reset": ["session_id": sessionId]])
         composing = false
         page = CandidatePage()
-        AiImeAppState.sharedCandidates?.hide()
+        AiImeAppState.candidatePanel?.hide()
         super.deactivateServer(sender)
     }
 
-    override func candidates(_ sender: Any!) -> [Any]! {
-        return page.rows
-    }
-
-    override func candidateSelected(_ candidateString: NSAttributedString!) {
-        guard !updatingPanel, let row = candidateString?.string,
-              let key = page.selectionKey(for: row), let client = self.client() else { return }
-        // Use the same path as a number key so clicks preserve other clauses and learning.
-        _ = sendKey(key, ch: nil, shift: false, textClient: client)
-    }
-
-    private func updatePanel(_ update: [String: Any]) {
-        let candidates = update["candidates"] as? [[String: Any]] ?? []
-        let previousPage = page
-        page = CandidatePage(candidates: candidates.compactMap { $0["text"] as? String },
-                             selected: update["selected_index"] as? Int ?? 0)
-        guard let panel = AiImeAppState.sharedCandidates else { return }
-
-        updatingPanel = true
-        defer { updatingPanel = false }
-
-        switch page.syncAction(from: previousPage, panelVisible: panel.isVisible()) {
-        case .hide:
-            panel.hide()
-        case .reload(let selectRow):
-            panel.update()
-            panel.show()
-            movePanelHighlight(panel, by: selectRow)
-        case .move(let fallbackDelta):
-            let delta: Int
-            if let currentText = panel.selectedCandidateString()?.string,
-               let currentRow = page.rows.firstIndex(of: currentText) {
-                delta = page.selectedRow - currentRow
-            } else {
-                delta = fallbackDelta
-            }
-            movePanelHighlight(panel, by: delta)
+    private func caretRect(for textClient: IMKTextInput) -> NSRect {
+        var rect = NSRect.zero
+        let sel = textClient.selectedRange()
+        let index = sel.location == NSNotFound ? 0 : sel.location
+        _ = textClient.attributes(forCharacterIndex: index, lineHeightRectangle: &rect)
+        if rect.origin == .zero && rect.size == .zero {
+            rect = textClient.firstRect(forCharacterRange: NSRange(location: index, length: 0), actualRange: nil)
         }
+        return rect
     }
 
-    private func movePanelHighlight(_ panel: IMKCandidates, by delta: Int) {
-        if delta > 0 {
-            for _ in 0..<delta {
-                panel.moveDown(nil)
-            }
-        } else if delta < 0 {
-            for _ in 0..<(-delta) {
-                panel.moveUp(nil)
-            }
+    private func updatePanel(_ update: [String: Any], textClient: IMKTextInput) {
+        let candidates = update["candidates"] as? [[String: Any]] ?? []
+        let clauseHeader = update["clause_header"] as? String
+        page = CandidatePage(
+            candidates: candidates.compactMap { $0["text"] as? String },
+            selected: update["selected_index"] as? Int ?? 0,
+            clauseHeader: clauseHeader
+        )
+        guard let panel = AiImeAppState.candidatePanel else { return }
+        guard !page.rows.isEmpty else {
+            panel.hide()
+            return
+        }
+        panel.show(page: page, caretRect: caretRect(for: textClient)) { [weak self] rowIndex in
+            guard let self, let key = self.page.selectionKey(forRow: rowIndex),
+                  let client = self.client() else { return }
+            // Use the same path as a number key so clicks preserve other clauses and learning.
+            _ = self.sendKey(key, ch: nil, shift: false, textClient: client)
         }
     }
 
@@ -176,7 +155,7 @@ final class AiImeInputController: IMKInputController {
                 selectionRange: NSRange(location: marked.length, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
             )
-            updatePanel(update)
+            updatePanel(update, textClient: textClient)
             return true
         }
 
@@ -184,7 +163,7 @@ final class AiImeInputController: IMKInputController {
            let text = commit["text"] as? String {
             composing = false
             page = CandidatePage()
-            AiImeAppState.sharedCandidates?.hide()
+            AiImeAppState.candidatePanel?.hide()
             textClient.insertText(text, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
             return true
         }
@@ -194,7 +173,7 @@ final class AiImeInputController: IMKInputController {
            let nextDisplay = cas["next_display_text"] as? String {
             composing = true
             page = CandidatePage()
-            AiImeAppState.sharedCandidates?.hide()
+            AiImeAppState.candidatePanel?.hide()
             textClient.insertText(commitText, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
             textClient.setMarkedText(
                 nextDisplay,
@@ -207,7 +186,7 @@ final class AiImeInputController: IMKInputController {
         if resp["Cancel"] != nil {
             composing = false
             page = CandidatePage()
-            AiImeAppState.sharedCandidates?.hide()
+            AiImeAppState.candidatePanel?.hide()
             textClient.setMarkedText(
                 "",
                 selectionRange: NSRange(location: 0, length: 0),

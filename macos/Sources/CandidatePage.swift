@@ -1,40 +1,35 @@
 import Foundation
 
-/// Match the engine's seven quick-selection keys while keeping IMKCandidates rows clean
-/// so the native macOS selection highlight stays synchronized without full panel reloads.
+/// Match the engine's seven quick-selection keys for the custom candidate panel.
 struct CandidatePage: Equatable {
-    static let keyCodes = [18, 19, 20, 21, 23, 22, 26]
+    static let pageSize = 7
     let rows: [String]
     let selectedRow: Int
+    let pageNumber: Int
+    let pageCount: Int
+    let clauseHeader: String?
 
-    enum PanelSync: Equatable {
-        case hide
-        case reload(selectRow: Int)
-        case move(delta: Int)
-    }
-
-    init(candidates: [String] = [], selected: Int = 0) {
+    init(candidates: [String] = [], selected: Int = 0, clauseHeader: String? = nil) {
         guard candidates.indices.contains(selected) else {
             rows = []
             selectedRow = 0
+            pageNumber = 0
+            pageCount = 0
+            self.clauseHeader = nil
             return
         }
-        let size = Self.keyCodes.count
-        let start = selected / size * size
+        let size = Self.pageSize
+        let pageIndex = selected / size
+        let start = pageIndex * size
         selectedRow = selected - start
+        pageNumber = pageIndex + 1
+        pageCount = (candidates.count + size - 1) / size
         rows = Array(candidates[start..<min(start + size, candidates.count)])
+        self.clauseHeader = clauseHeader
     }
 
-    func selectionKey(for row: String) -> Int? {
-        guard let index = rows.firstIndex(of: row) else { return nil }
+    func selectionKey(forRow index: Int) -> Int? {
+        guard rows.indices.contains(index) else { return nil }
         return 0x31 + index
-    }
-
-    func syncAction(from previous: CandidatePage, panelVisible: Bool) -> PanelSync {
-        guard !rows.isEmpty else { return .hide }
-        if panelVisible && previous.rows == rows {
-            return .move(delta: selectedRow - previous.selectedRow)
-        }
-        return .reload(selectRow: selectedRow)
     }
 }
