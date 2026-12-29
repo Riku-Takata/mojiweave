@@ -258,7 +258,7 @@ impl StructuredStorage {
         let total_vocab: i64 =
             conn.query_row("SELECT COUNT(*) FROM vocabulary", [], |r| r.get(0))?;
 
-        println!("=== AI-IME Structured Data Stats ===");
+        println!("=== Minamo Structured Data Stats ===");
         println!("  Database        : {}", self.path.display());
         println!("  Total Commits   : {total_commits}  (お試しLoRA目安: 500 / 本番目安: 2000)");
         println!("  DPO Preferences : {total_prefs}  (却下vs採用ペア)");

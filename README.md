@@ -1,6 +1,7 @@
-# AI-IME — ローカル完結・自分専用に育つ Windows / macOS ネイティブ AI-IME (Rust + TSF / InputMethodKit)
+# Minamo — ローカル完結・自分専用に育つ Windows / macOS ネイティブ AI-IME
 
-**CapsLock などのモード切り替えを廃止**し、ローマ字入力のままローカル LLM（Ollama / `llama-server`）で日本語・英語・カタカナ・顔文字・絵文字をシームレスに変換する Windows ネイティブ TSF IME です。
+**Minamo（水面）** は、CapsLock などのモード切り替えを廃止し、ローマ字入力のままローカル LLM（Ollama / `llama-server`）で日本語・英語・カタカナ・顔文字・絵文字をシームレスに変換する、Rust + TSF / InputMethodKit 製のクロスプラットフォーム IME です。
+水面が鏡のように姿を映し、途切れなく流れるように、使うほどあなた自身の語彙・文体・書き癖をローカルに蓄積・反映していきます。
 
 > **コンセプト：クラウドに全打鍵を送らず、自分のマシンだけで「自分専用のIME」を育てる**
 > - すべての推論・辞書・確定ログは **自分のPC（＋自宅/サブ機 GPU サーバー）内で完全完結**。
@@ -132,7 +133,7 @@ cp ai-ime.example.json ai-ime.local.json
 chmod +x ./macos/build-and-install.sh
 ./macos/build-and-install.sh
 ```
-インストール後、一度 macOS を**ログアウト → 再ログイン**し、「システム設定 → キーボード → テキスト入力 → 入力ソース → 編集 → `+` → 日本語 → **AI-IME (Modeless)**」を追加すれば有効になります。
+インストール後、一度 macOS を**ログアウト → 再ログイン**し、「システム設定 → キーボード → テキスト入力 → 入力ソース → 編集 → `+` → 日本語 → **Minamo**」を追加すれば有効になります。
 
 ---
 

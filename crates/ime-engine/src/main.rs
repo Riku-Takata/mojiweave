@@ -80,7 +80,7 @@ fn main() {
     let snippets = Arc::new(PersonalSnippets::load_default());
     let training_log = Arc::new(TrainingLogger::load_default());
 
-    println!("=== AI-IME Engine (Cross-Platform: Windows TSF / macOS InputMethodKit) ===");
+    println!("=== Minamo Engine (Cross-Platform: Windows TSF / macOS InputMethodKit) ===");
     println!("  IPC Endpoint : {IPC_ENDPOINT}");
     println!("  LLM Endpoint : {}", cfg.endpoint_url);
     println!("  LLM Model    : {}", cfg.model);
