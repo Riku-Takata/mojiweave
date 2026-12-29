@@ -50,6 +50,7 @@ Get-Content logs/diagnostics.jsonl -Tail 30 -Wait
 |---|---|
 | 通常入力 | 0ms リアルタイム「かな／英字」自動プレビュー（Shift 大文字混在対応）＋ ライブ漢字変換 |
 | `Space` | 文脈・アプリ名・ウィンドウタイトル付き AI 変換（複数候補ポップアップ表示） |
+| 変換前の `Tab` | 人名辞書で検索。姓と名の候補があれば左右で切り替え |
 | `←` / `→` | 複数文節のフォーカス移動（選択中文節に太い下線） |
 | `Space` / `↓` / `↑` | 選択中文節の候補切り替え（8件以上は自動ページ送り） |
 | `1` 〜 `7` / マウスクリック | 現在ページの候補を一発選択・確定 |
@@ -60,6 +61,24 @@ Get-Content logs/diagnostics.jsonl -Tail 30 -Wait
 | `Esc` | 変換キャンセル |
 
 ---
+
+## 読みと人名の変換
+
+`nya` は「にゃ」、`nnya` は「んや」、`nnnya` は「んにゃ」です。
+`konnyaku` は「こんやく」、`konnnyaku` は「こんにゃく」と入力できます。
+`kanji` のように次が通常の子音なら、n は1つで「ん」になります。
+
+- `Space` で通常変換します。辞書にある著名人などのフルネームを優先し、単文節には一般語の同音異義語や人名候補を補います。
+- 姓名を組み合わせるときは読みを入力し、変換前に `Tab` を押します。`↑↓` で姓を選び、`→` で名に移り、`↑↓` で選んで `Enter` で確定します。Macでは候補欄の「▶」が選択中の行です。数字キーやクリックでは選択後に次の文節に進み、最後の文節で確定します。
+- 姓名の分割は合計4～16文字で各2文字以上、姓が最長の一致を採用します。区切りが違う場合は姓・名を別々に変換できます。辞書検索は端末内で行います。通常の先読み、AI変換、確定履歴の学習と推論への利用は従来どおりです。Tabは秘密入力モードではありません。
+
+### 辞書の導入と更新
+
+macOS の `./macos/build-and-install.sh` は初回に Python 3 で辞書を取得し、端末内で索引を作成します。自動取得を省くには `MOJIWEAVE_DOWNLOAD_LEXICON=0` を指定します。取得できなくても通常の変換は使えます。
+
+Windows ではリポジトリ直下で `python scripts/build_lexicon.py` を実行後、エンジンを再起動します。Mac で更新する場合は `python3 scripts/build_lexicon.py` の後にインストールスクリプトを再実行します。取得済みの `JMdict_e.gz` と `JMnedict.xml.gz` があれば `--source-dir` で両ファイルのディレクトリを指定できます。
+
+`data/lexicon.tsv` は [JMdict](https://www.edrdg.org/jmdict/j_jmdict.html) と [JMnedict](https://www.edrdg.org/enamdict/enamdict_doc.html) の読みと表記を抽出・分類し、優先度や人名内の出現頻度で並べ替えた派生データです。原辞書の著作権は Electronic Dictionary Research and Development Group に帰属します。[EDRDG の利用条件](https://www.edrdg.org/edrdg/licence.html) と [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) が適用されます。生成物は Git 管理外です。
 
 ## 推奨構成（1台PC でも、サブ機 GPU サーバーでも動作）
 

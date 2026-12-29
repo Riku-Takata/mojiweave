@@ -7,6 +7,7 @@ use protocol::{
 
 use crate::candidate_ui::{CandidateUiHandle, MAX_VISIBLE_ROWS};
 use crate::emoji::lookup_emoji_and_kaomoji;
+use crate::lexicon::Lexicon;
 use crate::llm::LlmClient;
 use crate::profile::UserProfiler;
 use crate::romaji::{
@@ -159,6 +160,7 @@ pub struct EngineCore {
     snippets: Arc<PersonalSnippets>,
     training_log: Arc<TrainingLogger>,
     storage: Arc<StructuredStorage>,
+    lexicon: Lexicon,
     ui: CandidateUiHandle,
 }
 
@@ -169,6 +171,7 @@ impl EngineCore {
         snippets: Arc<PersonalSnippets>,
         training_log: Arc<TrainingLogger>,
         storage: Arc<StructuredStorage>,
+        lexicon: Lexicon,
         ui: CandidateUiHandle,
     ) -> Self {
         let live_convert_enabled = std::env::var("AI_IME_LIVE_CONVERT")
@@ -185,6 +188,7 @@ impl EngineCore {
             snippets,
             training_log,
             storage,
+            lexicon,
             ui,
         }
     }
@@ -519,7 +523,7 @@ impl EngineCore {
         // 1. Check if this key triggers initial segmented conversion OR lazy per-clause alternative fetch
         enum PendingNetwork {
             None,
-            InitialConvert(String),
+            InitialConvert(String, bool),
             ClauseAlts {
                 active_idx: usize,
                 before: String,
@@ -532,8 +536,12 @@ impl EngineCore {
             let mut map = self.sessions.lock().unwrap();
             let st = map.entry(session_id).or_default();
 
-            if vkey == VK_SPACE && !shift && !st.raw_buffer.is_empty() && !st.converting {
-                PendingNetwork::InitialConvert(st.raw_buffer.clone())
+            if matches!(vkey, VK_SPACE | VK_TAB)
+                && !shift
+                && !st.raw_buffer.is_empty()
+                && !st.converting
+            {
+                PendingNetwork::InitialConvert(st.raw_buffer.clone(), vkey == VK_TAB)
             } else if st.converting
                 && matches!(vkey, VK_SPACE | VK_TAB | VK_DOWN)
                 && !shift
@@ -556,8 +564,11 @@ impl EngineCore {
         };
 
         match pending {
-            PendingNetwork::InitialConvert(raw_to_convert) => {
-                let clauses = self.build_initial_clauses(&context, &raw_to_convert);
+            PendingNetwork::InitialConvert(raw_to_convert, names_only) => {
+                let clauses = self.build_initial_clauses(&context, &raw_to_convert, names_only);
+                if clauses.is_empty() {
+                    return EngineResponse::PassThrough;
+                }
                 let mut map = self.sessions.lock().unwrap();
                 let st = map.entry(session_id).or_default();
                 st.left_context = context.left_context.clone();
@@ -974,7 +985,36 @@ impl EngineCore {
         EngineResponse::PassThrough
     }
 
-    fn build_initial_clauses(&self, context: &ContextSnapshot, raw: &str) -> Vec<ClauseState> {
+    fn name_clauses(&self, reading: &str) -> Vec<ClauseState> {
+        fn clause(values: Vec<&str>) -> ClauseState {
+            let mut result = ClauseState::new(Candidate {
+                text: values[0].into(),
+                label: CandidateKind::Kanji,
+            });
+            for text in values.into_iter().skip(1) {
+                result.push_unique(text.into(), CandidateKind::Kanji);
+            }
+            result.fetched_alts = true;
+            result
+        }
+        if let Some((surname, given)) = self.lexicon.split_name(reading) {
+            return vec![clause(surname), clause(given)];
+        }
+        let mut names = self.lexicon.lookup(reading, "person");
+        names.extend(self.lexicon.lookup(reading, "surname"));
+        names.extend(self.lexicon.lookup(reading, "given"));
+        if names.is_empty() {
+            return vec![];
+        }
+        vec![clause(names)]
+    }
+
+    fn build_initial_clauses(
+        &self,
+        context: &ContextSnapshot,
+        raw: &str,
+        names_only: bool,
+    ) -> Vec<ClauseState> {
         let hira = romaji_to_hiragana(raw);
         let kata = hiragana_to_katakana(&hira);
 
@@ -1003,6 +1043,9 @@ impl EngineCore {
             });
             clause.fetched_alts = true;
             return vec![clause];
+        }
+        if names_only {
+            return self.name_clauses(&hira);
         }
         let exact_learned = self.profiler.lookup_exact(raw, &private);
         let profile_snippet = self.profiler.format_for_prompt(&private);
@@ -1096,79 +1139,80 @@ impl EngineCore {
             return vec![clause];
         }
 
-        // If user has an exact learned correction for this raw input, prioritize it immediately!
-        if !exact_learned.is_empty() && segments.len() <= 1 {
-            let mut clause = ClauseState::new(Candidate {
-                text: exact_learned[0].clone(),
-                label: CandidateKind::AiBest,
-            });
-            for learned in exact_learned.into_iter().skip(1) {
-                clause.push_unique(learned, CandidateKind::AiBest);
-            }
-            for seg in segments {
-                clause.push_unique(seg, CandidateKind::AiBest);
-            }
-            for alt in extra_candidates {
-                clause.push_unique(alt, CandidateKind::Kanji);
-            }
-            if let Some((zenz_text, _)) = zenz_res {
-                clause.push_unique(zenz_text, CandidateKind::Kanji);
-            }
-            for em in lookup_emoji_and_kaomoji(&hira, 21) {
-                clause.push_unique(em, CandidateKind::Kanji);
-            }
-            clause.push_unique(hira, CandidateKind::Hiragana);
-            clause.push_unique(kata, CandidateKind::Katakana);
-            clause.push_unique(raw.to_string(), CandidateKind::RawAscii);
-            clause.fetched_alts = true;
-            return vec![clause];
-        }
-
-        if segments.len() > 1 {
-            segments
+        // Only a complete person match or a previously selected full name
+        // should override sentence segmentation. Keep the joined model output.
+        let people = self.lexicon.lookup(&hira, "person");
+        let split = self.lexicon.split_name(&hira);
+        let learned_name = split.as_ref().is_some_and(|(surnames, given)| {
+            exact_learned.iter().any(|text| {
+                surnames.iter().any(|s| {
+                    text.strip_prefix(s)
+                        .is_some_and(|rest| given.contains(&rest))
+                })
+            })
+        });
+        if segments.len() > 1 && people.is_empty() && !learned_name {
+            return segments
                 .into_iter()
-                .map(|seg| {
+                .map(|text| {
                     ClauseState::new(Candidate {
-                        text: seg,
+                        text,
                         label: CandidateKind::AiBest,
                     })
                 })
-                .collect()
-        } else {
-            let mut clause = if let Some(first) = segments.into_iter().next() {
-                ClauseState::new(Candidate {
-                    text: first,
-                    label: CandidateKind::AiBest,
-                })
-            } else if let Some((zenz_text, _)) = zenz_res.clone() {
-                ClauseState::new(Candidate {
-                    text: zenz_text,
-                    label: CandidateKind::Kanji,
-                })
-            } else {
-                crate::diagnostics::conversion("kana_fallback");
-                ClauseState::new(Candidate {
-                    text: hira.clone(),
-                    label: CandidateKind::Hiragana,
-                })
-            };
-
-            // Add LLM Line-2 homophone/kanji alternatives first so user sees rich kanji choices immediately!
-            for alt in extra_candidates {
-                clause.push_unique(alt, CandidateKind::Kanji);
-            }
-            if let Some((zenz_text, _)) = zenz_res {
-                clause.push_unique(zenz_text, CandidateKind::Kanji);
-            }
-            for em in lookup_emoji_and_kaomoji(&hira, 21) {
-                clause.push_unique(em, CandidateKind::Kanji);
-            }
-            clause.push_unique(hira, CandidateKind::Hiragana);
-            clause.push_unique(kata, CandidateKind::Katakana);
-            clause.push_unique(raw.to_string(), CandidateKind::RawAscii);
-            clause.fetched_alts = clause.candidates.len() > 1;
-            vec![clause]
+                .collect();
         }
+
+        let mut clause = ClauseState {
+            candidates: vec![],
+            selected_index: 0,
+            fetched_alts: true,
+        };
+        for text in exact_learned {
+            clause.push_unique(text, CandidateKind::AiBest);
+        }
+        for person in people {
+            clause.push_unique(person.into(), CandidateKind::Kanji);
+        }
+        clause.push_unique(segments.concat(), CandidateKind::AiBest);
+        for alt in extra_candidates {
+            clause.push_unique(alt, CandidateKind::Kanji);
+        }
+        if let Some((text, _)) = zenz_res {
+            clause.push_unique(text, CandidateKind::Kanji);
+        }
+        for text in self.lexicon.lookup(&hira, "word") {
+            clause.push_unique(text.into(), CandidateKind::Kanji);
+        }
+        if clause.candidates.is_empty() {
+            crate::diagnostics::conversion("kana_fallback");
+            clause.push_unique(hira.clone(), CandidateKind::Hiragana);
+        }
+        for em in lookup_emoji_and_kaomoji(&hira, 21) {
+            clause.push_unique(em, CandidateKind::Kanji);
+        }
+        clause.push_unique(hira.clone(), CandidateKind::Hiragana);
+        clause.push_unique(kata, CandidateKind::Katakana);
+        clause.push_unique(raw.to_string(), CandidateKind::RawAscii);
+
+        // Preserve quick keys for common words. Avoid a Cartesian product of
+        // name variants here: Tab exposes the full independent lists.
+        for kind in ["surname", "given"] {
+            for text in self
+                .lexicon
+                .lookup(&hira, kind)
+                .into_iter()
+                .take(MAX_VISIBLE_ROWS)
+            {
+                clause.push_unique(text.into(), CandidateKind::Kanji);
+            }
+        }
+        if let Some((surnames, given)) = split {
+            for name in given.into_iter().take(6 * MAX_VISIBLE_ROWS) {
+                clause.push_unique(format!("{}{name}", surnames[0]), CandidateKind::Kanji);
+            }
+        }
+        vec![clause]
     }
 }
 
@@ -1189,6 +1233,7 @@ mod tests {
             Arc::new(PersonalSnippets::load_from(path.join("snippets.json"))),
             Arc::new(TrainingLogger::new(path.join("train.jsonl"))),
             Arc::new(StructuredStorage::open_at(path.join("test.db")).unwrap()),
+            Lexicon::default(),
             CandidateUiHandle::spawn(),
         );
         (dir, core)
@@ -1465,6 +1510,62 @@ mod tests {
     }
 
     #[test]
+    fn tab_splits_unlisted_names_and_learns_the_full_selection() {
+        let (_dir, mut core, server) = offline_core();
+        core.lexicon =
+            Lexicon::from_data("はな\tgiven\t華\t花\nやまだ\tsurname\t山田\t山多\n".into());
+        send_str(&core, 1, "yamadahana");
+        assert_eq!(display(send_vk(&core, 1, VK_TAB)), "山田華");
+        assert_eq!(display(send_vk(&core, 1, 0x32)), "山多華");
+        assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "山多花");
+        assert!(
+            matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "山多花")
+        );
+        assert!(server.try_recv().unwrap().is_none());
+        let reply = reply_once(server, "山田|花");
+        send_str(&core, 1, "yamadahana");
+        assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "山多花");
+        reply.join().unwrap();
+    }
+
+    #[test]
+    fn full_person_matches_survive_model_segmentation() {
+        let (_dir, mut core, server) = offline_core();
+        core.lexicon = Lexicon::from_data("なつめそうせき\tperson\t夏目漱石".into());
+        let reply = reply_once(server, "夏目|そうせき");
+        send_str(&core, 1, "natsumesouseki");
+        assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "夏目漱石");
+        assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "夏目そうせき");
+        reply.join().unwrap();
+    }
+
+    #[test]
+    fn dictionary_augments_model_without_duplicates() {
+        let (_dir, mut core, server) = offline_core();
+        core.lexicon = Lexicon::from_data("こうかい\tword\t公開\t航海\t後悔".into());
+        let reply = reply_once(server, "公開");
+        send_str(&core, 1, "koukai");
+        assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "公開");
+        assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "航海");
+        assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "後悔");
+        reply.join().unwrap();
+    }
+
+    #[test]
+    fn numbered_selection_uses_current_page_after_wrapping() {
+        let (_dir, mut core, _server) = offline_core();
+        core.lexicon = Lexicon::from_data(
+            "あい\tgiven\t愛\t藍\t亜衣\t亜依\t愛衣\t愛依\t愛唯\t亜伊\t愛伊".into(),
+        );
+        send_str(&core, 1, "ai");
+        assert_eq!(display(send_vk(&core, 1, VK_TAB)), "愛");
+        assert_eq!(display(send_vk(&core, 1, VK_UP)), "愛伊");
+        assert!(
+            matches!(send_vk(&core, 1, 0x31), EngineResponse::Commit { text } if text == "亜伊")
+        );
+    }
+
+    #[test]
     fn multi_clause_navigation_and_commit_keep_utf16_offsets() {
         let (_dir, core, server) = offline_core();
         let reply = reply_once(server, "😀で|試す");
@@ -1504,7 +1605,12 @@ mod tests {
         let client = dir.path().join("client");
         let build = Command::new("swiftc")
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../macos"))
-            .args(["Sources/UnixSocketClient.swift", "Tests/main.swift", "-o"])
+            .args([
+                "Sources/UnixSocketClient.swift",
+                "Sources/CandidatePage.swift",
+                "Tests/main.swift",
+                "-o",
+            ])
             .arg(&client)
             .status()
             .unwrap();

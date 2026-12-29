@@ -8,8 +8,8 @@ final class AiImeInputController: IMKInputController {
     private let ipc = UnixSocketClient()
 
     private var composing = false
-    private var currentCandidates: [String] = []
-    private var currentSelectedIndex: Int = 0
+    private var page = CandidatePage()
+    private var updatingPanel = false
 
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         let pid = UInt64(ProcessInfo.processInfo.processIdentifier)
@@ -22,22 +22,39 @@ final class AiImeInputController: IMKInputController {
     override func deactivateServer(_ sender: Any!) {
         _ = ipc.send(["Reset": ["session_id": sessionId]])
         composing = false
-        currentCandidates = []
+        page = CandidatePage()
         AiImeAppState.sharedCandidates?.hide()
         super.deactivateServer(sender)
     }
 
     override func candidates(_ sender: Any!) -> [Any]! {
-        return currentCandidates
+        return page.rows
     }
 
     override func candidateSelected(_ candidateString: NSAttributedString!) {
-        guard let text = candidateString?.string, let client = self.client() else { return }
-        client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
-        _ = ipc.send(["Reset": ["session_id": sessionId]])
-        composing = false
-        currentCandidates = []
-        AiImeAppState.sharedCandidates?.hide()
+        guard !updatingPanel, let row = candidateString?.string,
+              let key = page.selectionKey(for: row), let client = self.client() else { return }
+        // Use the same path as a number key so clicks preserve other clauses and learning.
+        _ = sendKey(key, ch: nil, shift: false, textClient: client)
+    }
+
+    private func updatePanel(_ update: [String: Any]) {
+        let candidates = update["candidates"] as? [[String: Any]] ?? []
+        page = CandidatePage(candidates: candidates.compactMap { $0["text"] as? String },
+                             selected: update["selected_index"] as? Int ?? 0)
+        guard let panel = AiImeAppState.sharedCandidates else { return }
+        guard !page.rows.isEmpty else {
+            panel.hide()
+            return
+        }
+        updatingPanel = true
+        defer { updatingPanel = false }
+        panel.update()
+        panel.show()
+        let identifier = panel.candidateStringIdentifier(page.rows[page.selectedRow])
+        if identifier != NSNotFound {
+            _ = panel.selectCandidate(withIdentifier: identifier)
+        }
     }
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
@@ -84,6 +101,10 @@ final class AiImeInputController: IMKInputController {
             return false
         }
 
+        return sendKey(vk, ch: ch, shift: shift, textClient: textClient)
+    }
+
+    private func sendKey(_ vk: Int, ch: String?, shift: Bool, textClient: IMKTextInput) -> Bool {
         let appName = NSWorkspace.shared.frontmostApplication?.localizedName
         var leftContext = ""
         if vk == 0x20 {
@@ -103,8 +124,8 @@ final class AiImeInputController: IMKInputController {
                 "vkey": vk,
                 "ch": ch as Any,
                 "shift": shift,
-                "ctrl": ctrl,
-                "alt": alt,
+                "ctrl": false,
+                "alt": false,
                 "context": [
                     "left_context": leftContext,
                     "app_name": appName as Any,
@@ -121,28 +142,26 @@ final class AiImeInputController: IMKInputController {
         if let update = resp["UpdateComposition"] as? [String: Any],
            let displayText = update["display_text"] as? String {
             composing = true
+            let marked = NSMutableAttributedString(string: displayText)
+            if update["clause_header"] is String,
+               let span = update["active_clause_utf16"] as? [Int], span.count == 2,
+               span[0] >= 0, span[1] > 0, span[0] <= marked.length - span[1] {
+                marked.addAttribute(.underlineStyle, value: NSUnderlineStyle.thick.rawValue,
+                                    range: NSRange(location: span[0], length: span[1]))
+            }
             textClient.setMarkedText(
-                displayText,
-                selectionRange: NSRange(location: (displayText as NSString).length, length: 0),
+                marked,
+                selectionRange: NSRange(location: marked.length, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
             )
-            if let rawCands = update["candidates"] as? [[String: Any]] {
-                currentCandidates = rawCands.compactMap { $0["text"] as? String }
-                currentSelectedIndex = (update["selected_index"] as? Int) ?? 0
-                if !currentCandidates.isEmpty {
-                    AiImeAppState.sharedCandidates?.update()
-                    AiImeAppState.sharedCandidates?.show()
-                } else {
-                    AiImeAppState.sharedCandidates?.hide()
-                }
-            }
+            updatePanel(update)
             return true
         }
 
         if let commit = resp["Commit"] as? [String: Any],
            let text = commit["text"] as? String {
             composing = false
-            currentCandidates = []
+            page = CandidatePage()
             AiImeAppState.sharedCandidates?.hide()
             textClient.insertText(text, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
             return true
@@ -152,7 +171,7 @@ final class AiImeInputController: IMKInputController {
            let commitText = cas["commit_text"] as? String,
            let nextDisplay = cas["next_display_text"] as? String {
             composing = true
-            currentCandidates = []
+            page = CandidatePage()
             AiImeAppState.sharedCandidates?.hide()
             textClient.insertText(commitText, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
             textClient.setMarkedText(
@@ -165,7 +184,7 @@ final class AiImeInputController: IMKInputController {
 
         if resp["Cancel"] != nil {
             composing = false
-            currentCandidates = []
+            page = CandidatePage()
             AiImeAppState.sharedCandidates?.hide()
             textClient.setMarkedText(
                 "",

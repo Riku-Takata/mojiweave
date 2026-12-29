@@ -1,3 +1,13 @@
+// Before a vowel the second n starts a new syllable (konnichiha).
+// Before y, nn completes ん. A following nya needs its own n (konnnyaku).
+fn double_n_width(next: Option<&u8>) -> usize {
+    if matches!(next, Some(b'a' | b'i' | b'u' | b'e' | b'o')) {
+        1
+    } else {
+        2
+    }
+}
+
 /// Fast, allocation-light Romaji -> Hiragana and Hiragana -> Katakana converter.
 /// Used both as a hint to the LLM and as a 0ms fallback candidate.
 pub fn romaji_to_hiragana(input: &str) -> String {
@@ -18,16 +28,9 @@ pub fn romaji_to_hiragana(input: &str) -> String {
             continue;
         }
 
-        // Handle "nn": before a vowel or 'y' (e.g. "konnichiha"), only consume 1 'n' as 'ん'
-        // so the second 'n' combines with the vowel ("ni" -> "に"). Otherwise consume both ("nn" -> "ん").
         if i + 1 < bytes.len() && bytes[i] == b'n' && bytes[i + 1] == b'n' {
             out.push('ん');
-            if i + 2 < bytes.len() && matches!(bytes[i + 2], b'a' | b'i' | b'u' | b'e' | b'o' | b'y')
-            {
-                i += 1;
-            } else {
-                i += 2;
-            }
+            i += double_n_width(bytes.get(i + 2));
             continue;
         }
 
@@ -119,12 +122,7 @@ pub fn romaji_to_hiragana_live(input: &str) -> String {
 
         if i + 1 < bytes.len() && bytes[i] == b'n' && bytes[i + 1] == b'n' {
             out.push('ん');
-            if i + 2 < bytes.len() && matches!(bytes[i + 2], b'a' | b'i' | b'u' | b'e' | b'o' | b'y')
-            {
-                i += 1;
-            } else {
-                i += 2;
-            }
+            i += double_n_width(bytes.get(i + 2));
             continue;
         }
 
@@ -425,6 +423,31 @@ mod tests {
         assert_eq!(romaji_to_hiragana("shashin"), "しゃしん");
         assert_eq!(romaji_to_hiragana("chotto"), "ちょっと");
         assert_eq!(romaji_to_hiragana("ra-men"), "らーめん");
+    }
+
+    #[test]
+    fn double_n_finishes_before_y_in_preview_and_conversion() {
+        for (raw, expected) in [
+            ("hennkannyayuumeijinn", "へんかんやゆうめいじん"),
+            ("konnnyaku", "こんにゃく"),
+            ("konnyaku", "こんやく"),
+            ("nnya", "んや"),
+            ("nnyu", "んゆ"),
+            ("nnyo", "んよ"),
+            ("nya", "にゃ"),
+            ("nyu", "にゅ"),
+            ("nyo", "にょ"),
+            ("n'ya", "んや"),
+            ("kanji", "かんじ"),
+            ("konnichiha", "こんにちは"),
+        ] {
+            assert_eq!(romaji_to_hiragana(raw), expected, "{raw}");
+            assert_eq!(smart_live_preview(raw), expected, "{raw}");
+        }
+        assert_eq!(smart_live_preview("hennkanny"), "へんかんy");
+        let mut raw = "hennkannya".to_string();
+        pop_one_display_unit(&mut raw);
+        assert_eq!(smart_live_preview(&raw), "へんかん");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use protocol::UNIX_SOCKET_PATH as IPC_ENDPOINT;
 mod candidate_ui;
 mod diagnostics;
 mod emoji;
+mod lexicon;
 mod llm;
 mod paths;
 mod pipe_server;
@@ -104,6 +105,7 @@ fn main() {
         snippets,
         training_log,
         storage,
+        lexicon::Lexicon::load(),
         ui,
     ));
 
