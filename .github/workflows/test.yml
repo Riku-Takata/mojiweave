@@ -1,0 +1,27 @@
+name: Workspace tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked --workspace
+      - run: cargo test --locked --workspace
+      - name: Build InputMethodKit client
+        if: runner.os == 'macOS'
+        run: |
+          plutil -lint macos/Resources/Info.plist
+          swiftc -O -framework Cocoa -framework InputMethodKit macos/Sources/*.swift -o "$RUNNER_TEMP/AiIme"

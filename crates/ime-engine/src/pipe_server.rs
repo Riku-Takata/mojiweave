@@ -6,7 +6,11 @@ use protocol::EngineRequest;
 
 use crate::session::EngineCore;
 
-fn serve_stream<R: std::io::Read, W: Write>(reader_stream: R, mut writer: W, core: Arc<EngineCore>) {
+pub(crate) fn serve_stream<R: std::io::Read, W: Write>(
+    reader_stream: R,
+    mut writer: W,
+    core: Arc<EngineCore>,
+) {
     let mut reader = BufReader::new(reader_stream);
     let mut line = String::new();
 

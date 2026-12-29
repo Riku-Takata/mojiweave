@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::snippets::PrivateValues;
+
 const MAX_PROMPT_ENTRIES: usize = 40;
 const SPLIT_COMMIT_WINDOW: Duration = Duration::from_secs(12);
 
@@ -14,6 +16,14 @@ pub struct LearnedEntry {
     pub text: String,
     pub count: u32,
     pub updated_epoch_secs: u64,
+}
+
+impl LearnedEntry {
+    fn is_shareable(&self, private: &PrivateValues) -> bool {
+        // Older conversions could include an echoed application field.
+        let echoed_app = self.text.starts_with("app=\"") && !self.raw.starts_with("app=");
+        !echoed_app && !private.contains_in(&self.raw) && !private.contains_in(&self.text)
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -169,34 +179,40 @@ impl UserProfiler {
     }
 
     /// Returns exact learned candidates for `raw_romaji`, sorted by highest frequency & recency.
-    pub fn lookup_exact(&self, raw_romaji: &str) -> Vec<String> {
+    pub fn lookup_exact(&self, raw_romaji: &str, private: &PrivateValues) -> Vec<String> {
         let target = raw_romaji.trim().to_ascii_lowercase();
         let Ok(map) = self.entries.lock() else {
             return vec![];
         };
         let mut matches: Vec<&LearnedEntry> = map
             .values()
-            .filter(|e| e.raw == target)
+            .filter(|e| e.raw == target && e.is_shareable(private))
             .collect();
         matches.sort_by(|a, b| {
             b.count
                 .cmp(&a.count)
                 .then_with(|| b.updated_epoch_secs.cmp(&a.updated_epoch_secs))
         });
-        matches.into_iter().map(|e| e.text.clone()).take(3).collect()
+        matches
+            .into_iter()
+            .map(|e| e.text.clone())
+            .take(3)
+            .collect()
     }
 
     /// Formats the top learned terms into a compact prompt snippet injected into `gemma4:12b`'s
     /// cached system prompt so the LLM adapts to the user's vocabulary (e.g. fighting games, tech).
-    pub fn format_for_prompt(&self) -> String {
+    pub fn format_for_prompt(&self, private: &PrivateValues) -> String {
         let Ok(map) = self.entries.lock() else {
             return String::new();
         };
-        if map.is_empty() {
+        // Older versions learned private expansions. Never send these back to a model.
+        let mut list: Vec<&LearnedEntry> =
+            map.values().filter(|e| e.is_shareable(private)).collect();
+        if list.is_empty() {
             return String::new();
         }
 
-        let mut list: Vec<&LearnedEntry> = map.values().collect();
         list.sort_by(|a, b| {
             b.count
                 .cmp(&a.count)
@@ -232,10 +248,8 @@ mod tests {
 
     #[test]
     fn auto_learns_split_correction_after_cancel() {
-        let tmp = std::env::temp_dir().join(format!(
-            "ai_ime_profile_test_{}.json",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("ai_ime_profile_test_{}.json", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
 
         let profiler = UserProfiler::load_from(tmp.clone());
@@ -244,9 +258,11 @@ mod tests {
         profiler.record_commit(1, "tame", "溜め");
         profiler.record_commit(1, "apaka", "アパカ");
 
-        let exact = profiler.lookup_exact("tameapaka");
+        let exact = profiler.lookup_exact("tameapaka", &PrivateValues::default());
         assert_eq!(exact, vec!["溜めアパカ"]);
-        assert!(profiler.format_for_prompt().contains("tameapaka -> 溜めアパカ"));
+        assert!(profiler
+            .format_for_prompt(&PrivateValues::default())
+            .contains("tameapaka -> 溜めアパカ"));
 
         let _ = std::fs::remove_file(&tmp);
     }

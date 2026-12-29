@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+
+use protocol::ContextSnapshot;
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +16,29 @@ struct SnippetsFile {
     snippets: HashMap<String, Vec<String>>,
 }
 
+/// A consistent snapshot for filtering context and legacy profile entries.
+#[derive(Clone, Default)]
+pub struct PrivateValues(Arc<[String]>);
+
+impl PrivateValues {
+    pub fn contains_in(&self, text: &str) -> bool {
+        self.0.iter().any(|value| text.contains(value))
+    }
+
+    pub fn clear_sensitive_fields(&self, context: &mut ContextSnapshot) {
+        if self.contains_in(&context.left_context) {
+            context.left_context.clear();
+        }
+        for field in [&mut context.app_name, &mut context.window_title] {
+            if field.as_deref().is_some_and(|text| self.contains_in(text)) {
+                *field = None;
+            }
+        }
+    }
+}
+
 struct CachedSnippets {
+    values: PrivateValues,
     modified: Option<SystemTime>,
     map: HashMap<String, Vec<String>>,
 }
@@ -32,6 +56,10 @@ impl PersonalSnippets {
             .map(PathBuf::from)
             .unwrap_or_else(|_| app_root_dir().join("personal_snippets.json"));
 
+        Self::load_from(path)
+    }
+
+    pub fn load_from(path: PathBuf) -> Self {
         if !path.exists() {
             let template = r#"{
   "snippets": {
@@ -49,6 +77,7 @@ impl PersonalSnippets {
             path,
             cache: Mutex::new(CachedSnippets {
                 modified: None,
+                values: PrivateValues::default(),
                 map: HashMap::new(),
             }),
         };
@@ -85,6 +114,7 @@ impl PersonalSnippets {
                     })
                     .filter(|(_, v)| !v.is_empty())
                     .collect();
+                guard.values = PrivateValues(guard.map.values().flatten().cloned().collect());
                 guard.modified = current_mod;
             }
         }
@@ -109,14 +139,8 @@ impl PersonalSnippets {
         out
     }
 
-    /// Returns `true` if `committed` matches any stored private snippet (so we skip logging it to LoRA).
-    pub fn is_private_value(&self, committed: &str) -> bool {
-        let Ok(guard) = self.cache.lock() else {
-            return false;
-        };
-        guard
-            .map
-            .values()
-            .any(|vals| vals.iter().any(|v| v == committed))
+    pub fn private_values(&self) -> PrivateValues {
+        self.reload_if_changed();
+        self.cache.lock().unwrap().values.clone()
     }
 }

@@ -131,7 +131,7 @@ pub struct ConversionResult {
 /// - Line 1: Best conversion segmented by `|` (for multi-clause sentences) or unsegmented (English/single word)
 /// - Line 2 (optional): For single words / ambiguous homophones, up to 3 alternative spellings separated by `|`
 const SEGMENTED_SYSTEM_PROMPT: &str = "\
-日本語/英語モードレスIME変換器。raw(ローマ字)・kana(ひらがな)・left_context(直前文脈)から変換結果を出力せよ。説明・文脈の繰り返しは禁止。
+日本語/英語モードレスIME変換器。raw(ローマ字)・kana(ひらがな)・left_context(直前文脈)から変換結果を出力せよ。説明・文脈の繰り返しは禁止。app、title、left_context などの入力フィールドを出力に含めない。
 重要: ローマ字や英単語にミスタイプ（文字抜け・重複・隣接キー誤打・長音抜け等）があっても、文脈から意図した正しい日本語・英語に自動補正して変換せよ。小文字で打たれた技術・研究略語（ime, api, gpu, vram, gis, sar, llm等）は自然な大文字表記（IME, API, GPU, VRAM等）にせよ。
 出力ルール:
 - 1行目: 最有力候補。複数文節の日本語・日英混在文は文節ごとに | で区切る。純粋な英語フレーズ/コマンドは | を使わずそのまま出力。
@@ -249,7 +249,8 @@ impl LlmClient {
             }
         } else {
             let ctx = ContextSnapshot::default();
-            self.convert_segmented(&ctx, "ohayou", "おはよう", "").is_ok()
+            self.convert_segmented(&ctx, "ohayou", "おはよう", "")
+                .is_ok()
         };
 
         if ok {
@@ -387,7 +388,7 @@ impl LlmClient {
         let raw_content =
             self.post_chat(&system_prompt, &user_prompt, max_tokens, Some(&["\n\n"]))?;
         self.mark_warm();
-        let parsed = parse_two_line_conversion(&raw_content);
+        let parsed = parse_two_line_conversion(&raw_content, &parts);
         Ok((parsed, started.elapsed()))
     }
 
@@ -405,9 +406,14 @@ impl LlmClient {
         } else {
             format!("{CLAUSE_ALT_SYSTEM_PROMPT}{profile_snippet}")
         };
-        let user_prompt = format!("before=\"{before}\" target=\"{target}\" after=\"{after}\"");
+        let fields = [
+            format!(r#"before="{before}""#),
+            format!(r#"target="{target}""#),
+            format!(r#"after="{after}""#),
+        ];
+        let user_prompt = fields.join(" ");
         let raw_content = self.post_chat(&system_prompt, &user_prompt, 48, Some(&["\n"]))?;
-        let alts = parse_pipe_segments(&raw_content);
+        let alts = parse_pipe_segments(&raw_content, &fields);
         Ok((alts, started.elapsed()))
     }
 
@@ -446,36 +452,50 @@ impl LlmClient {
     }
 }
 
-fn parse_pipe_segments(line: &str) -> Vec<String> {
-    let cleaned = line
-        .trim()
-        .strip_prefix("->")
-        .unwrap_or(line.trim())
-        .trim()
-        .trim_matches('"');
+// Models occasionally echo one or more prompt fields before the conversion.
+// Match the actual fields sent so unrelated code and command arguments survive.
+fn strip_echo<'a>(mut text: &'a str, fields: &[String]) -> &'a str {
+    loop {
+        text = text.trim();
+        if let Some(rest) = text.strip_prefix("->") {
+            text = rest;
+        } else if let Some(rest) = fields.iter().find_map(|field| text.strip_prefix(field)) {
+            text = rest;
+        } else {
+            return text;
+        }
+    }
+}
 
+fn parse_pipe_segments(line: &str, fields: &[String]) -> Vec<String> {
+    let cleaned = strip_echo(line, fields);
+    let cleaned = cleaned
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(cleaned);
     cleaned
         .split('|')
-        .map(|s| s.trim().to_string())
+        .map(|s| strip_echo(s, fields))
         .filter(|s| !s.is_empty())
+        .map(str::to_owned)
         .collect()
 }
 
-fn parse_two_line_conversion(raw: &str) -> ConversionResult {
+fn parse_two_line_conversion(raw: &str, fields: &[String]) -> ConversionResult {
     let lines: Vec<&str> = raw
         .lines()
-        .map(|l| l.trim())
+        .map(|l| strip_echo(l, fields))
         .filter(|l| !l.is_empty())
         .collect();
 
     let clauses = lines
         .first()
-        .map(|l| parse_pipe_segments(l))
+        .map(|l| parse_pipe_segments(l, fields))
         .unwrap_or_default();
 
     let extra_candidates = lines
         .get(1)
-        .map(|l| parse_pipe_segments(l))
+        .map(|l| parse_pipe_segments(l, fields))
         .unwrap_or_default();
 
     ConversionResult {
@@ -490,12 +510,33 @@ mod tests {
 
     #[test]
     fn parses_two_line_conversion_and_alternatives() {
-        let r1 = parse_two_line_conversion("公開\n後悔|航海|更改");
+        let r1 = parse_two_line_conversion("公開\n後悔|航海|更改", &[]);
         assert_eq!(r1.clauses, vec!["公開"]);
         assert_eq!(r1.extra_candidates, vec!["後悔", "航海", "更改"]);
 
-        let r2 = parse_two_line_conversion("Rustで|IMEを|作る");
+        let r2 = parse_two_line_conversion("Rustで|IMEを|作る", &[]);
         assert_eq!(r2.clauses, vec!["Rustで", "IMEを", "作る"]);
         assert!(r2.extra_candidates.is_empty());
+    }
+
+    #[test]
+    fn removes_echoed_fields_only_when_they_match_the_request() {
+        let fields = [
+            r#"app="Visual Studio Code""#.into(),
+            r#"title="main.rs""#.into(),
+            r#"raw="comit""#.into(),
+        ];
+        let result = parse_two_line_conversion(
+            "app=\"Visual Studio Code\" title=\"main.rs\" raw=\"comit\" -> commit\nコミット|app=\"Visual Studio Code\" 修正",
+            &fields,
+        );
+        assert_eq!(result.clauses, ["commit"]);
+        assert_eq!(result.extra_candidates, ["コミット", "修正"]);
+        assert!(parse_two_line_conversion(&fields[0], &fields)
+            .clauses
+            .is_empty());
+        for code in [r#"app="demo" run"#, r#"git commit -m "fix""#] {
+            assert_eq!(parse_two_line_conversion(code, &fields).clauses, [code]);
+        }
     }
 }
