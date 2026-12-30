@@ -96,9 +96,16 @@ try {
         if ($needsEngineRebuild) {
             Write-SyncLog "BUILD: building ime-engine in staging target dir..."
             $stagingTarget = Join-Path $root "target\auto-sync-staging"
-            $buildOut = & cargo build --release --locked -p ime-engine --target-dir $stagingTarget 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                $tail = ($buildOut | Select-Object -Last 10) -join " | "
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $buildOut = & cargo build --release --locked -p ime-engine --target-dir $stagingTarget 2>&1
+                $buildExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($buildExit -ne 0) {
+                $tail = ($buildOut | ForEach-Object { "$_" } | Select-Object -Last 10) -join " | "
                 Write-SyncLog "ERROR: cargo build failed: $tail"
                 exit 1
             }
