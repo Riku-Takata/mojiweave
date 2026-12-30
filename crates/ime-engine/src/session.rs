@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use protocol::{
     Candidate, CandidateKind, CaretRect, ContextSnapshot, EngineRequest, EngineResponse,
@@ -30,11 +32,12 @@ const VK_RIGHT: u16 = 0x27;
 const VK_DOWN: u16 = 0x28;
 const VK_DELETE: u16 = 0x2E;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ClauseState {
     candidates: Vec<Candidate>,
     selected_index: usize,
     fetched_alts: bool,
+    pending_alts: Option<mpsc::Receiver<Vec<String>>>,
 }
 
 fn split_punctuation(text: &str) -> (&str, &str) {
@@ -55,6 +58,7 @@ impl ClauseState {
             candidates: vec![initial],
             selected_index: 0,
             fetched_alts: false,
+            pending_alts: None,
         }
     }
 
@@ -175,7 +179,19 @@ impl SessionState {
 type ConversionCacheKey = (String, String, String);
 type ConversionCacheVal = (Vec<String>, Vec<String>);
 
+const INTERACTIVE_WAIT: Duration = Duration::from_millis(300);
+
+// Slow endpoints can outlive the key event. Bound outstanding requests per engine.
+struct InteractiveSlot(Arc<AtomicUsize>);
+
+impl Drop for InteractiveSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct EngineCore {
+    interactive_count: Arc<AtomicUsize>,
     sessions: Mutex<HashMap<u64, SessionState>>,
     live_cache: Arc<Mutex<HashMap<u64, LiveCacheEntry>>>,
     conversion_cache: Arc<Mutex<HashMap<ConversionCacheKey, ConversionCacheVal>>>,
@@ -207,6 +223,7 @@ impl EngineCore {
         Self {
             sessions: Mutex::new(HashMap::new()),
             live_cache: Arc::new(Mutex::new(HashMap::new())),
+            interactive_count: Arc::default(),
             conversion_cache: Arc::new(Mutex::new(HashMap::new())),
             prefetch_gen: Arc::new(Mutex::new(HashMap::new())),
             live_convert_enabled,
@@ -224,6 +241,24 @@ impl EngineCore {
     pub fn with_sync(mut self, sync: Option<Arc<SyncHandle>>) -> Self {
         self.sync = sync;
         self
+    }
+
+    fn start_interactive<T: Send + 'static>(
+        &self,
+        request: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<mpsc::Receiver<T>> {
+        let slot = InteractiveSlot(self.interactive_count.clone());
+        if self.interactive_count.fetch_add(1, Ordering::Relaxed) >= 8 {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _slot = slot;
+                let _ = tx.send(request());
+            })
+            .ok()?;
+        Some(rx)
     }
 
     fn cache_key(context: &ContextSnapshot, raw: &str) -> ConversionCacheKey {
@@ -732,33 +767,38 @@ impl EngineCore {
                 let profile_snippet = self
                     .profiler
                     .format_for_prompt(&self.snippets.private_values());
-                let alts = match self.llm.convert_clause_alternatives(
-                    &before,
-                    target,
-                    &after,
-                    reading_hint,
-                    &profile_snippet,
-                ) {
-                    Ok((list, elapsed)) => {
-                        println!(
-                            "[CLAUSE_ALT] target=\"{target}\" reading={reading_hint:?} -> {:?} ({} ms)",
-                            list,
-                            elapsed.as_millis()
-                        );
-                        list
-                    }
-                    Err(err) => {
-                        eprintln!("[CLAUSE_ALT fallback] {err}");
-                        vec![]
+                let llm = self.llm.clone();
+                let target = target.to_owned();
+                let model_suffix = suffix.to_owned();
+                let reading = reading_hint.map(str::to_owned);
+                let mut pending = self.start_interactive(move || {
+                    let (list, _) = llm
+                        .convert_clause_alternatives(
+                            &before,
+                            &target,
+                            &after,
+                            reading.as_deref(),
+                            &profile_snippet,
+                        )
+                        .unwrap_or_default();
+                    list.into_iter()
+                        .map(|alt| restore_punctuation(&alt, &model_suffix))
+                        .collect::<Vec<_>>()
+                });
+                let alts = match pending.as_ref().map(|rx| rx.recv_timeout(INTERACTIVE_WAIT)) {
+                    Some(Err(mpsc::RecvTimeoutError::Timeout)) => vec![],
+                    result => {
+                        pending = None;
+                        result.and_then(Result::ok).unwrap_or_default()
                     }
                 };
 
                 let mut map = self.sessions.lock().unwrap();
                 let st = map.entry(session_id).or_default();
                 if let Some(clause) = st.clauses.get_mut(active_idx) {
+                    clause.pending_alts = pending;
                     for alt in alts {
-                        clause
-                            .push_unique(restore_punctuation(&alt, suffix), CandidateKind::AiBest);
+                        clause.push_unique(alt, CandidateKind::AiBest);
                     }
                     if let Some((_, lex_alts)) = lex_match {
                         for alt in lex_alts.into_iter().take(3 * MAX_VISIBLE_ROWS) {
@@ -910,6 +950,18 @@ impl EngineCore {
                 }
                 VK_SPACE | VK_TAB | VK_DOWN => {
                     if let Some(clause) = st.clauses.get_mut(st.active_clause) {
+                        if let Some(rx) = &clause.pending_alts {
+                            match rx.try_recv() {
+                                Ok(alts) => {
+                                    clause.pending_alts = None;
+                                    for alt in alts {
+                                        clause.push_unique(alt, CandidateKind::AiBest);
+                                    }
+                                }
+                                Err(mpsc::TryRecvError::Disconnected) => clause.pending_alts = None,
+                                Err(mpsc::TryRecvError::Empty) => {}
+                            }
+                        }
                         if !clause.candidates.is_empty() {
                             if shift {
                                 clause.selected_index =
@@ -1315,59 +1367,55 @@ impl EngineCore {
             println!("[CACHE HIT 0ms] raw=\"{raw}\" -> {:?}", segs);
             (segs, extra, None)
         } else {
-            let run_zenz = !kata.chars().any(|c| c.is_ascii_alphabetic());
-            let (llm_res, zenz_res) = std::thread::scope(|s| {
-                let llm_handle = s.spawn(|| {
-                    self.llm.convert_segmented(
-                        "segmented",
-                        context,
-                        body,
-                        reading,
-                        &profile_snippet,
-                    )
-                });
-                let zenz_handle = s.spawn(|| {
-                    if run_zenz {
-                        self.llm
-                            .convert_zenz("zenz", context, split_punctuation(&kata).0)
-                    } else {
-                        None
-                    }
-                });
-                (
-                    llm_handle
-                        .join()
-                        .unwrap_or_else(|_| Err("llm thread panicked".to_string())),
-                    zenz_handle.join().ok().flatten(),
-                )
-            });
-
-            let (segments, extra_candidates) = match llm_res {
-                Ok((mut res, elapsed)) if !res.clauses.is_empty() => {
-                    Self::restore_model_suffix(&mut res.clauses, &mut res.extra_candidates, suffix);
-                    println!(
-                        "[LLM] raw=\"{raw}\" -> clauses={:?} extra={:?} ({} ms)",
-                        res.clauses,
-                        res.extra_candidates,
-                        elapsed.as_millis()
-                    );
-                    if let Ok(mut cache) = self.conversion_cache.lock() {
-                        if cache.len() >= 512 {
-                            cache.clear();
-                        }
-                        cache.insert(
-                            cache_key,
-                            (res.clauses.clone(), res.extra_candidates.clone()),
+            let deadline = Instant::now() + INTERACTIVE_WAIT;
+            let llm = self.llm.clone();
+            let cache = self.conversion_cache.clone();
+            let ctx = context.clone();
+            let body = body.to_owned();
+            let reading = reading.to_owned();
+            let model_suffix = suffix.to_owned();
+            let key = cache_key.clone();
+            let model = self.start_interactive(move || {
+                if let Ok((mut res, _)) =
+                    llm.convert_segmented("segmented", &ctx, &body, &reading, &profile_snippet)
+                {
+                    if !res.clauses.is_empty() {
+                        Self::restore_model_suffix(
+                            &mut res.clauses,
+                            &mut res.extra_candidates,
+                            &model_suffix,
                         );
+                        if let Ok(mut cache) = cache.lock() {
+                            if cache.len() >= 512 {
+                                cache.clear();
+                            }
+                            cache.insert(key, (res.clauses, res.extra_candidates));
+                        }
                     }
-                    (res.clauses, res.extra_candidates)
                 }
-                Ok((_, _)) => (vec![], vec![]),
-                Err(err) => {
-                    eprintln!("[LLM fallback] {err}");
-                    (vec![], vec![])
-                }
+            });
+            let zenz_res = if !kata.chars().any(|c| c.is_ascii_alphabetic()) {
+                let llm = self.llm.clone();
+                let ctx = context.clone();
+                let input = split_punctuation(&kata).0.to_owned();
+                self.start_interactive(move || llm.convert_zenz("zenz", &ctx, &input))
+                    .and_then(|rx| {
+                        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                            .ok()
+                    })
+                    .flatten()
+            } else {
+                None
             };
+            if let Some(rx) = model {
+                let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+            let (segments, extra_candidates) = self
+                .conversion_cache
+                .lock()
+                .ok()
+                .and_then(|cache| cache.get(&cache_key).cloned())
+                .unwrap_or_default();
 
             if let Some((zenz_text, elapsed)) = &zenz_res {
                 println!(
@@ -1432,6 +1480,7 @@ impl EngineCore {
             candidates: vec![],
             selected_index: 0,
             fetched_alts: true,
+            pending_alts: None,
         };
         for text in exact_learned {
             clause.push_unique_learned(text, CandidateKind::AiBest);
@@ -1996,6 +2045,89 @@ mod tests {
     }
 
     #[test]
+    fn slow_model_preserves_zenz_selection_and_caches_late_result() {
+        let (_dir, mut core, server) = mock_core(true);
+        core.live_convert_enabled = false;
+        send_str(&core, 1, "kanji");
+        let (release, wait) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut model = None;
+            for _ in 0..2 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap();
+                if req.url() == "/zenz" {
+                    req.respond(tiny_http::Response::from_string(
+                        r#"{"choices":[{"text":"??"}]}"#,
+                    ))
+                    .unwrap();
+                } else {
+                    model = Some(req);
+                }
+            }
+            wait.recv_timeout(Duration::from_secs(1)).unwrap();
+            model
+                .unwrap()
+                .respond(tiny_http::Response::from_string(
+                    r#"{"message":{"content":"??"}}"#,
+                ))
+                .unwrap();
+        });
+        assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "??");
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        let key = EngineCore::cache_key(&ContextSnapshot::default(), "kanji");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !core.conversion_cache.lock().unwrap().contains_key(&key) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(core.sessions.lock().unwrap()[&1].full_display_text(), "??");
+        send_str(&core, 2, "kanji");
+        assert_eq!(display(send_vk(&core, 2, VK_SPACE)), "??");
+    }
+
+    #[test]
+    fn slow_alternatives_cycle_local_candidates_before_late_model_result() {
+        let (_dir, mut core, server) = offline_core();
+        core.lexicon = Lexicon::from_data("???\tword\t??\t??\n".into());
+        let (release, wait) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let first = server
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap();
+            first
+                .respond(tiny_http::Response::from_string(
+                    r#"{"message":{"content":"??|??"}}"#,
+                ))
+                .unwrap();
+            let second = server
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap();
+            wait.recv_timeout(Duration::from_secs(1)).unwrap();
+            second
+                .respond(tiny_http::Response::from_string(
+                    r#"{"message":{"content":"??"}}"#,
+                ))
+                .unwrap();
+        });
+        send_str(&core, 1, "kanjidesu");
+        assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "????");
+        assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "????");
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while core.interactive_count.load(Ordering::Relaxed) != 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "????");
+    }
+
+    #[test]
     fn multi_clause_navigation_and_commit_keep_utf16_offsets() {
         let (_dir, core, server) = offline_core();
         let reply = reply_once(server, "😀で|試す");
@@ -2088,7 +2220,9 @@ mod tests {
         reply.join().unwrap();
 
         assert_eq!(selected_index, 0);
-        assert!(candidates.iter().any(|c| c.text == "誤学習フレーズ" && c.learned));
+        assert!(candidates
+            .iter()
+            .any(|c| c.text == "誤学習フレーズ" && c.learned));
         assert!(candidates.iter().any(|c| c.text == "山田" && c.learned));
         assert!(candidates.iter().any(|c| c.text == "やまだ" && !c.learned));
 
