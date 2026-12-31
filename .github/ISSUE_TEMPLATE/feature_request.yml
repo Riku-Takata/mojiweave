@@ -1,0 +1,32 @@
+name: Feature Request / 機能要望
+description: 入力や変換で改善したいことを提案します
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [投稿ガイド](https://github.com/Riku-Takata/mojiweave/blob/main/docs/issues.md)を確認し、公開できる架空の例を使ってください。
+  - type: textarea
+    id: situation
+    attributes:
+      label: 利用場面と困りごと
+      description: どの OS やアプリで、どんな操作に困っていますか？
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 希望する動作
+      description: 入力例やキー操作に対して、どんな結果が得られると便利ですか？
+    validations:
+      required: true
+  - type: textarea
+    id: workaround
+    attributes:
+      label: 現在の回避策（あれば）
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 公開前の確認
+      options:
+        - label: 個人情報や実際の打鍵履歴、接続先、認証情報を含めていません
+          required: true

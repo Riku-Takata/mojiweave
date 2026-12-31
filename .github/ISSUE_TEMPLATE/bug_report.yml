@@ -5,6 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
+        [投稿ガイド](https://github.com/Riku-Takata/mojiweave/blob/main/docs/issues.md)を確認し、公開できる架空の例を使ってください。
+
         > **AIエージェント（Codex / Claude Code / Antigravity 等）をお使いの方へ**
         > このリポジトリ直下の `AGENTS.md` に自動報告手順を記載しています。エージェントに「このエラーを `AGENTS.md` に従って Issue 報告して」と伝えるだけで、プライバシーをマスクした診断情報付きで起票できます。
 
@@ -26,7 +28,7 @@ body:
     attributes:
       label: 診断出力（`ime-engine --report`）
       description: |
-        以下のコマンド出力をそのまま貼り付けてください（ホスト名・トークン・打鍵履歴は自動で除外されます）：
+        以下のコマンドの診断結果を確認し、公開できる部分だけを貼り付けてください。生ログは添付しないでください。
         - macOS: `"$HOME/Library/Application Support/MojiWeave/ime-engine" --report`
         - Windows: `.\target\release\ime-engine.exe --report`
       render: markdown
