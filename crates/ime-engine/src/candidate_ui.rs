@@ -5,22 +5,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use protocol::{Candidate, CandidateKind, CaretRect};
-use windows::core::{w, PCWSTR};
+use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
     InvalidateRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
     FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, GetGUIThreadInfo, GUITHREADINFO,
     LoadCursorW, IDC_ARROW, PostMessageW, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, CS_DROPSHADOW,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MSG, SWP_NOACTIVATE,
     SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSW,
     WS_BORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -83,15 +83,14 @@ impl CandidateUiHandle {
             st.candidates = candidates;
             st.selected_index = selected_index;
             st.header = header;
-            if caret_rect.is_some() {
-                st.caret_rect = caret_rect;
-            }
+            st.caret_rect = caret_rect;
         }
         self.notify_ui();
     }
 
     pub fn hide(&self) {
         if let Ok(mut st) = self.state.lock() {
+            st.caret_rect = None;
             if !st.visible {
                 return;
             }
@@ -113,8 +112,46 @@ impl CandidateUiHandle {
     }
 }
 
+fn foreground_caret() -> Option<CaretRect> {
+    unsafe {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut info).is_ok() && !info.hwndCaret.is_invalid() {
+            let mut point = POINT { x: info.rcCaret.left, y: info.rcCaret.top };
+            if ClientToScreen(info.hwndCaret, &mut point).as_bool() {
+                return Some(CaretRect {
+                    left: point.x,
+                    top: point.y,
+                    right: point.x,
+                    bottom: point.y + (info.rcCaret.bottom - info.rcCaret.top),
+                });
+            }
+        }
+        let mut point = POINT::default();
+        GetCursorPos(&mut point).ok()?;
+        Some(CaretRect {
+            left: point.x + 12,
+            top: point.y,
+            right: point.x + 12,
+            bottom: point.y + 16,
+        })
+    }
+}
+
 fn run_ui_thread(hwnd_out: Arc<AtomicIsize>) {
     unsafe {
+        // Resolve dynamically for Windows versions without thread DPI awareness.
+        if let Ok(user32) = GetModuleHandleW(w!("user32.dll")) {
+            if let Some(proc) = GetProcAddress(user32, s!("SetThreadDpiAwarenessContext")) {
+                let set_context: unsafe extern "system" fn(isize) -> isize = std::mem::transmute(proc);
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, then v1.
+                if set_context(-4) == 0 {
+                    set_context(-3);
+                }
+            }
+        }
         let hmodule = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
         let hinstance = HINSTANCE(hmodule.0);
         let class_name = w!("AiImeCandidatePopup");
@@ -276,26 +313,21 @@ unsafe extern "system" fn wnd_proc(
                 let height = header_h + rows * ROW_HEIGHT + PADDING * 2;
                 let width = POPUP_WIDTH;
 
-                let (mut x, mut y) = if let Some(rc) = snapshot.caret_rect {
-                    (rc.left, rc.bottom + 4)
-                } else {
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
-                    (pt.x + 12, pt.y + 20)
+                let Some(caret) = snapshot.caret_rect.or_else(foreground_caret) else {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    return LRESULT(0);
                 };
-
-                let screen_w = GetSystemMetrics(SM_CXSCREEN);
-                let screen_h = GetSystemMetrics(SM_CYSCREEN);
-                if x + width > screen_w - 8 {
-                    x = (screen_w - width - 8).max(8);
+                let anchor = POINT { x: caret.left, y: caret.top };
+                let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    return LRESULT(0);
                 }
-                if y + height > screen_h - 48 {
-                    if let Some(rc) = snapshot.caret_rect {
-                        y = (rc.top - height - 4).max(8);
-                    } else {
-                        y = (screen_h - height - 48).max(8);
-                    }
-                }
+                let (x, y) = super::popup_position(caret, info.rcWork, width, height);
 
                 let _ = SetWindowPos(
                     hwnd,
@@ -491,4 +523,41 @@ impl CandidateUiHandle {
     }
 
     pub fn hide(&self) {}
+}
+
+#[cfg(windows)]
+fn popup_position(
+    caret: protocol::CaretRect,
+    work: windows::Win32::Foundation::RECT,
+    width: i32,
+    height: i32,
+) -> (i32, i32) {
+    const MARGIN: i32 = 8;
+    const GAP: i32 = 4;
+    let left = work.left + MARGIN;
+    let top = work.top + MARGIN;
+    let right = (work.right - width - MARGIN).max(left);
+    let bottom = (work.bottom - height - MARGIN).max(top);
+    let y = if caret.bottom + GAP > bottom {
+        caret.top - height - GAP
+    } else {
+        caret.bottom + GAP
+    };
+    (caret.left.clamp(left, right), y.clamp(top, bottom))
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn popup_stays_in_secondary_work_area() {
+    use windows::Win32::Foundation::RECT;
+    let left = RECT { left: -1600, top: -300, right: 0, bottom: 560 };
+    let right = RECT { left: 1920, top: 200, right: 3200, bottom: 1000 };
+    let position = |work, x, y| {
+        let caret = protocol::CaretRect { left: x, top: y, right: x, bottom: y + 20 };
+        popup_position(caret, work, 380, 200)
+    };
+    assert_eq!(position(left, -1600, -250), (-1592, -226));
+    assert_eq!(position(right, 2100, 210), (2100, 234));
+    assert_eq!(position(right, 3190, 950), (2812, 746));
+    assert_eq!(position(left, -10, -300), (-388, -276));
 }
