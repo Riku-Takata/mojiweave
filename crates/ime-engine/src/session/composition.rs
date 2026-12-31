@@ -11,8 +11,9 @@ use std::time::Instant;
 const WINDOW_KANA: usize = 72;
 
 #[derive(Clone, Debug)]
+#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct Prefix {
-    end: usize,
+    pub(super) end: usize,
     display: String,
     converted: bool,
 }

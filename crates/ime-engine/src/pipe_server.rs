@@ -11,6 +11,8 @@ pub(crate) fn serve_stream<R: std::io::Read, W: Write>(
     mut writer: W,
     core: Arc<EngineCore>,
 ) {
+    #[cfg(windows)]
+    let mut guard = WindowsComposition::default();
     let mut reader = BufReader::new(reader_stream);
     let mut line = String::new();
 
@@ -23,10 +25,26 @@ pub(crate) fn serve_stream<R: std::io::Read, W: Write>(
                 if trimmed.is_empty() {
                     continue;
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(reply) = core.resume_request(trimmed) {
+                    if writer
+                        .write_all(reply.as_bytes())
+                        .and_then(|_| writer.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 match serde_json::from_str::<EngineRequest>(trimmed) {
                     Ok(req) => {
-                        let resp = core.handle(req);
-                        if let Ok(json_line) = resp.to_json_line() {
+                        #[cfg(target_os = "macos")]
+                        let line = core.recoverable_response(req);
+                        #[cfg(windows)]
+                        let line = guard.handle(&core, req).to_json_line();
+                        #[cfg(not(any(target_os = "macos", windows)))]
+                        let line = core.handle(req).to_json_line();
+                        if let Ok(json_line) = line {
                             if writer.write_all(json_line.as_bytes()).is_err() {
                                 break;
                             }
@@ -40,6 +58,54 @@ pub(crate) fn serve_stream<R: std::io::Read, W: Write>(
             }
             Err(_) => break,
         }
+    }
+}
+
+// A TSF pipe belongs to one text service. Closing a crashed client's pipe
+// releases its shared handle even if no focus-loss message arrived.
+#[cfg(windows)]
+#[derive(Default)]
+struct WindowsComposition(Option<std::fs::File>);
+
+#[cfg(windows)]
+impl WindowsComposition {
+    fn handle(&mut self, core: &EngineCore, request: EngineRequest) -> protocol::EngineResponse {
+        use protocol::EngineResponse;
+        let ending = matches!(
+            request,
+            EngineRequest::FocusChanged { focused: false, .. } | EngineRequest::Reset { .. }
+        );
+        let was_active = self.0.is_some();
+        if !was_active
+            && matches!(
+                request,
+                EngineRequest::KeyDown { .. } | EngineRequest::UndoLastCommit { .. }
+            )
+        {
+            let dir = crate::paths::app_root_dir().join("logs");
+            let _ = std::fs::create_dir_all(&dir);
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("composition.lock"))
+            {
+                Ok(file) => self.0 = Some(file),
+                // The installer owns the exclusive handle during replacement.
+                Err(e) if e.raw_os_error() == Some(32) => return EngineResponse::PassThrough,
+                Err(_) => {}
+            }
+        }
+        let response = core.handle(request);
+        if ending
+            || matches!(
+                response,
+                EngineResponse::Commit { .. } | EngineResponse::Cancel
+            )
+            || (!was_active && matches!(response, EngineResponse::PassThrough))
+        {
+            self.0 = None;
+        }
+        response
     }
 }
 
@@ -141,6 +207,13 @@ pub fn run_ipc_server(core: Arc<EngineCore>) -> Result<(), String> {
 
     let _ = std::fs::remove_file(UNIX_SOCKET_PATH);
     let listener = UnixListener::bind(UNIX_SOCKET_PATH).map_err(|e| e.to_string())?;
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(UNIX_SOCKET_PATH, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    }
 
     for stream in listener.incoming() {
         let Ok(stream) = stream else {

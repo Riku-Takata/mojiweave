@@ -81,3 +81,73 @@ for ch in "hennkannya" {
 }
 let text = key(13)["Commit"] as? [String: Any]
 precondition(text?["text"] as? String == "へんかんや")
+
+// Every disconnect below destroys the Rust session, including all live caches.
+func typeKeys(_ raw: String) {
+    for ch in raw { _ = key(Int(ch.uppercased().utf8.first!), String(ch)) }
+}
+
+typeKeys("kyouha,moji")
+precondition(client.markedText == "きょうは、文字")
+// Rust closes the connection here without notifying the client.
+typeKeys("wo")
+precondition(client.markedText == "きょうは、文字を")
+client.disconnect()
+_ = key(8)
+precondition(client.markedText == "きょうは、文字")
+client.disconnect()
+precondition((key(13)["Commit"] as? [String: Any])?["text"] as? String == "きょうは、文字")
+precondition(client.markedText.isEmpty)
+client.disconnect()
+precondition(key(13)["PassThrough"] != nil)
+
+// Selected homophone and candidate list must both survive.
+typeKeys("hashi")
+_ = key(32)
+precondition(client.markedText == "橋")
+client.disconnect()
+_ = key(32)
+precondition(client.markedText == "箸")
+client.disconnect()
+precondition((key(13)["Commit"] as? [String: Any])?["text"] as? String == "箸")
+
+// Simulate the interval before launchd binds a replacement socket.
+let path = CommandLine.arguments[1]
+typeKana()
+client.disconnect()
+try FileManager.default.moveItem(atPath: path, toPath: path + ".away")
+typeKeys("nq")
+_ = key(8)
+precondition(client.markedText == "かn")
+try FileManager.default.moveItem(atPath: path + ".away", toPath: path)
+typeKeys("a")
+precondition(client.markedText == "かな")
+precondition(key(27)["Cancel"] != nil)
+client.disconnect()
+typeKana()
+precondition(client.markedText == "か")
+_ = key(27)
+
+typeKeys("moji")
+client.disconnect()
+try FileManager.default.moveItem(atPath: path, toPath: path + ".away")
+precondition((key(13)["Commit"] as? [String: Any])?["text"] as? String == "文字")
+precondition(client.markedText.isEmpty)
+try FileManager.default.moveItem(atPath: path + ".away", toPath: path)
+typeKana()
+_ = key(27)
+
+let lockPath = path + ".lock"
+let first = CompositionLock(path: lockPath)
+let second = CompositionLock(path: lockPath)
+precondition(first.acquire() && second.acquire())
+let installer = open(lockPath, O_RDWR)
+precondition(installer >= 0)
+first.release()
+precondition(flock(installer, LOCK_EX | LOCK_NB) != 0)
+second.release()
+precondition(flock(installer, LOCK_EX | LOCK_NB) == 0)
+precondition(!first.acquire())
+close(installer)
+precondition(first.acquire())
+first.release()

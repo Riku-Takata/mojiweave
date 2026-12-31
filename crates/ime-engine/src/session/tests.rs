@@ -1293,12 +1293,13 @@ fn macos_swift_client_handles_cancel_and_reuses_socket() {
     use std::os::unix::net::UnixListener;
     use std::process::Command;
 
-    let (dir, core, _server) = offline_core();
+    let dir = tempfile::tempdir().unwrap();
     let client = dir.path().join("client");
     let build = Command::new("swiftc")
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../macos"))
         .args([
             "Sources/UnixSocketClient.swift",
+            "Sources/CompositionLock.swift",
             "Sources/CandidatePage.swift",
             "Tests/main.swift",
             "-o",
@@ -1312,11 +1313,50 @@ fn macos_swift_client_handles_cancel_and_reuses_socket() {
     let sockets = tempfile::tempdir_in("/tmp").unwrap();
     let socket = sockets.path().join("test.sock");
     let listener = UnixListener::bind(&socket).unwrap();
+    // End the first connection immediately after a successful marked-text
+    // update. Swift must discover the stale descriptor on its next send.
+    struct CrashAfterMark(std::os::unix::net::UnixStream);
+    impl std::io::Write for CrashAfterMark {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.write_all(data)?;
+            if String::from_utf8_lossy(data).contains(r#""display_text":"きょうは、文字""#) {
+                self.0.shutdown(std::net::Shutdown::Both)?;
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = stop.clone();
     let worker = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        crate::pipe_server::serve_stream(stream.try_clone().unwrap(), stream, Arc::new(core));
+        for stream in listener.incoming() {
+            if done.load(Ordering::Acquire) {
+                break;
+            }
+            // Each new connection gets a fresh engine with no session history.
+            let stream = stream.unwrap();
+            let (_dir, mut core, _server) = offline_core();
+            core.live_convert_enabled = true;
+            Arc::get_mut(&mut core.lexicon).unwrap().load_preview("もじ\t文字\n");
+            let context = ContextSnapshot {
+                app_name: Some("MojiWeave tests".into()),
+                ..ContextSnapshot::default()
+            };
+            core.conversion_cache.lock().unwrap().insert(
+                EngineCore::cache_key(&context, "hashi"),
+                (vec!["橋".into()], vec!["箸".into()]),
+            );
+            crate::pipe_server::serve_stream(
+                stream.try_clone().unwrap(), CrashAfterMark(stream), Arc::new(core),
+            );
+        }
     });
-    let status = Command::new(client).arg(socket).status().unwrap();
+    let status = Command::new(client).arg(&socket).status().unwrap();
+    stop.store(true, Ordering::Release);
+    let _ = std::os::unix::net::UnixStream::connect(socket);
     assert!(status.success());
     worker.join().unwrap();
 }
@@ -1913,4 +1953,74 @@ fn short_preview_respects_a_confirmed_homophone_and_keeps_space_options() {
     core.profiler.record_commit(1, "kanji", "漢字");
     assert_eq!(core.render_live_display(1, "kanji", 0, &context), "漢字");
     assert!(server.try_recv().unwrap().is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recovery_rejects_mismatched_sessions_and_omits_surrounding_text() {
+    let (_dir, core, server) = offline_core();
+    let reply = core
+        .recoverable_response(EngineRequest::KeyDown {
+            session_id: 41,
+            vkey: 75,
+            ch: Some('k'),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot {
+                left_context: "not-in-snapshot".into(),
+                ..ContextSnapshot::default()
+            },
+        })
+        .unwrap();
+    assert!(!reply.contains("not-in-snapshot"));
+    let json: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    let data = &json["UpdateComposition"]["recovery"];
+    let resume = |id: u64| {
+        serde_json::json!({
+            "Resume": {"session_id": id, "snapshot": data}
+        })
+        .to_string()
+    };
+    assert_eq!(
+        core.resume_request(&resume(42)),
+        Some("{\"restored\":false}\n")
+    );
+    assert!(!core.sessions.lock().unwrap().contains_key(&42));
+    core.handle(EngineRequest::Reset { session_id: 41 });
+    assert_eq!(
+        core.resume_request(&resume(41)),
+        Some("{\"restored\":true}\n")
+    );
+    send_str(&core, 41, "a");
+    assert_eq!(core.sessions.lock().unwrap()[&41].last_displayed, "か");
+    assert!(server.try_recv().unwrap().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn updater_cannot_take_an_exclusive_handle_during_composition() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("composition.lock");
+    let take = || OpenOptions::new().write(true).share_mode(0).open(&path);
+    let first = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap();
+    let second = OpenOptions::new().append(true).open(&path).unwrap();
+    drop(first);
+    assert_eq!(take().unwrap_err().raw_os_error(), Some(32));
+    drop(second);
+    let _installer = take().unwrap();
+    assert_eq!(
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(32)
+    );
 }

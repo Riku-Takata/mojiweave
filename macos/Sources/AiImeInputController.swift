@@ -7,6 +7,7 @@ final class AiImeInputController: IMKInputController {
     private let sessionId: UInt64
     private let ipc = UnixSocketClient()
 
+    private let compositionLock = CompositionLock()
     private var composing = false
     private var page = CandidatePage()
 
@@ -18,9 +19,33 @@ final class AiImeInputController: IMKInputController {
         super.init(server: server, delegate: delegate, client: inputClient)
     }
 
-    override func deactivateServer(_ sender: Any!) {
-        _ = ipc.send(["Reset": ["session_id": sessionId]])
+    // Commit only if the original mark still exists. A host may already
+    // have committed it or switched to another text field.
+    private func finishMarkedText() {
+        guard composing else { return }
         composing = false
+        let text = ipc.markedText
+        if let target = client(), !text.isEmpty {
+            let range = target.markedRange()
+            if range.location != NSNotFound, range.length == (text as NSString).length,
+               target.attributedSubstring(from: range)?.string == text {
+                target.insertText(text, replacementRange: range)
+            }
+        }
+        _ = ipc.send(["Reset": ["session_id": sessionId]])
+        compositionLock.release()
+        page = CandidatePage()
+        AiImeAppState.candidatePanel?.hide()
+    }
+
+    override func commitComposition(_ sender: Any!) {
+        finishMarkedText()
+    }
+
+    override func deactivateServer(_ sender: Any!) {
+        if composing { finishMarkedText() }
+        else { _ = ipc.send(["Reset": ["session_id": sessionId]]) }
+        compositionLock.release()
         page = CandidatePage()
         AiImeAppState.candidatePanel?.hide()
         super.deactivateServer(sender)
@@ -118,6 +143,8 @@ final class AiImeInputController: IMKInputController {
 
         // Ctrl+Backspace (keyCode 51) -> Undo last commit
         if ctrl && !shift && event.keyCode == 51 && !composing {
+            guard compositionLock.acquire() else { return false }
+            defer { if !composing { compositionLock.release() } }
             if let resp = ipc.send(["UndoLastCommit": ["session_id": sessionId]]),
                let undo = resp["UndoCommit"] as? [String: Any],
                let restore = undo["restore_display"] as? String {
@@ -148,6 +175,8 @@ final class AiImeInputController: IMKInputController {
     }
 
     private func sendKey(_ vk: Int, ch: String?, shift: Bool, textClient: IMKTextInput) -> Bool {
+        guard compositionLock.acquire() else { return false }
+        defer { if !composing { compositionLock.release() } }
         let appName = NSWorkspace.shared.frontmostApplication?.localizedName
         var leftContext = ""
         if vk == 0x20 {
@@ -186,6 +215,15 @@ final class AiImeInputController: IMKInputController {
 
     private func applyResponse(_ resp: [String: Any], textClient: IMKTextInput) -> Bool {
 
+        defer { if !composing { compositionLock.release() } }
+        if resp["PreserveMarkedText"] != nil { return true }
+        if let text = resp["CommitAndPass"] as? String {
+            composing = false
+            page = CandidatePage()
+            AiImeAppState.candidatePanel?.hide()
+            textClient.insertText(text, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+            return false
+        }
         if let update = resp["UpdateComposition"] as? [String: Any],
            let displayText = update["display_text"] as? String {
             composing = true
