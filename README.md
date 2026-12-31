@@ -229,6 +229,33 @@ flowchart LR
 
 ## 環境構築（セットアップ）
 
+### 0. 推論バックエンドの準備（Ollama / zenz）
+
+#### Ollama モデルと必要 VRAM の目安
+| 環境（VRAM 目安） | 推奨モデル | 備考 |
+|---|---|---|
+| **VRAM 12GB 以上** | `gemma4:12b` | 標準推奨。文脈付き分節変換・タイポ補正の精度が高い |
+| **VRAM 8GB 前後** | `gemma4:e4b-it-qat` | `gemma4:12b` は VRAM 8GB 環境では全層が GPU に載らず失敗・低速化するため軽量モデルを推奨（応答が速く先読み／Space 変換に収まりやすい） |
+
+```bash
+ollama pull gemma4:12b
+# VRAM 8GB 以下の場合は軽量モデルを使用:
+# ollama pull gemma4:e4b-it-qat
+```
+
+#### zenz 用 `llama-server` の起動（任意・高速ライブ変換）
+約 40ms の高速かな漢字変換・ライブ変換を有効にするには、[Miwa-Keita/zenz-v3.2-small-gguf](https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf) から GGUF モデル（例: `ggml-model-Q5_K_M.gguf`）を入手し、`llama-server` で起動します。
+
+本家の `llama.cpp` でそのまま読み込むと `unknown pre-tokenizer type: 'gpt2-small-japanese-char'` エラーになるため、`--override-kv` を指定して起動します：
+
+```powershell
+llama-server -m ggml-model-Q5_K_M.gguf --host 127.0.0.1 --port 8081 -c 2048 -np 2 -ngl 99 --override-kv tokenizer.ggml.pre=str:gpt-2
+```
+
+- 8081 番ポートが他のサービス（Windows の IIS 等）と競合する場合は任意の空きポートへ変更し、`ai-ime.local.json` の `zenz_url` も同じポートに合わせてください。
+
+---
+
 ### 1. 設定ファイルの作成（`ai-ime.local.json`）
 
 `ai-ime.example.json` をコピーして `ai-ime.local.json`（`.gitignore` 対象）を作成します。
@@ -334,13 +361,17 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-startup.ps1
 
 ## マルチデバイス運用（Tailscale 同期ハブ & Auto-Sync）
 
-### 1. サブ機（ハブ）側で同期サーバーを起動
+### 1. サブ機（ハブ）側で同期サーバーを起動 & Tailscale Serve で公開
 ```powershell
-# ローカル 8082 番で SQLite 集約ハブを起動し、Tailscale Serve 経由で HTTPS 公開
+# ローカル 8082 番で SQLite 集約ハブを起動
 .\target\release\ime-engine.exe --sync-server --bind 127.0.0.1:8082 --token "YOUR_SECRET_TOKEN"
-tailscale serve --bg --https=8082 http://127.0.0.1:8082
+
+# Tailscale Serve 経由で Ollama (11434) / zenz (8081) / 同期ハブ (8082) を HTTPS 公開
+tailscale serve --bg --https=11434 http://127.0.0.1:11434
+tailscale serve --bg --https=8081  http://127.0.0.1:8081
+tailscale serve --bg --https=8082  http://127.0.0.1:8082
 ```
-各端末の `ai-ime.local.json` に `sync_url`・`sync_token`・`device_id` を設定すると、バックグラウンドで自動同期が始まります。
+各端末の `ai-ime.local.json` に `llm_url`・`zenz_url`・`sync_url`・`sync_token`・`device_id` を設定すると、サブ機の推論とバックグラウンド自動同期が有効になります。
 
 ### 2. リポジトリ自動最新化（Auto-Sync）
 Mac・Windows 双方で開発・利用する場合、`main` ブランチがクリーンな状態のときだけ 5 分ごとに `origin/main` を fast-forward 取得し、変更があった場合のみ自動で再ビルド・エンジン再起動を行うスクリプトを用意しています（作業ブランチ滞在中や未コミット変更がある間は自動スキップ）。
