@@ -73,6 +73,11 @@ pub fn romaji_to_hiragana_live(input: &str) -> String {
         if bytes[i].is_ascii_uppercase() {
             // Look ahead up to 10 lowercase chars to see if there's a non-romaji English consonant
             // (like 'c' in "Mac", 's'/'t' in "Rust", 'w'/'s' in "Windows").
+            if let Some(end) = english_particle_boundary(&input[i..]) {
+                out.push_str(&input[i..i + end]);
+                i += end;
+                continue;
+            }
             let mut j = i + 1;
             let mut last_eng_end = i;
             let limit = (i + 11).min(bytes.len());
@@ -204,6 +209,27 @@ pub fn canonical_acronym(raw: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn starts_with_particle(suffix: &str) -> bool {
+    ["wo", "no", "ni", "de", "ha", "ga", "to", "mo"]
+        .iter()
+        .any(|particle| suffix.starts_with(particle))
+}
+
+// A doubled consonant in a capitalized word can otherwise become a small ?.
+fn english_particle_boundary(input: &str) -> Option<usize> {
+    let mut doubled = false;
+    for (index, pair) in input.as_bytes().windows(2).enumerate() {
+        if !pair[1].is_ascii_lowercase() {
+            break;
+        }
+        doubled |= pair[0] == pair[1] && is_consonant(pair[0]);
+        if doubled && starts_with_particle(&input[index + 1..]) {
+            return Some(index + 1);
+        }
+    }
+    None
+}
+
 /// 0ms real-time preview while typing:
 /// - Recognizes common lowercase tech/research acronyms ("ime" -> "IME", "api" -> "API", "vram" -> "VRAM")
 /// - Keeps pure English commands/paths ("docker compose", "git status", "docker") as raw ASCII
@@ -227,6 +253,7 @@ pub fn smart_live_preview(raw: &str) -> String {
     if raw.len() <= 10
         && raw.chars().all(|c| c.is_ascii_alphabetic())
         && raw.starts_with(|c: char| c.is_ascii_uppercase())
+        && english_particle_boundary(raw).is_none()
     {
         return raw.to_string();
     }
@@ -479,6 +506,15 @@ mod tests {
         assert_eq!(smart_live_preview("konnni"), "こんに");
         assert_eq!(smart_live_preview("docker"), "docker");
         assert_eq!(smart_live_preview("Rust"), "Rust");
+        for (raw, expected) in [
+            ("Issuewo", "Issueを"),
+            ("Classno", "Classの"),
+            ("Passwo", "Passを"),
+            ("Applewodasu", "Appleをだす"),
+        ] {
+            assert_eq!(romaji_to_hiragana_live(raw), expected);
+            assert_eq!(smart_live_preview(raw), expected);
+        }
         assert_eq!(smart_live_preview("git status"), "git status");
         assert_eq!(smart_live_preview("ime"), "IME");
         assert_eq!(smart_live_preview("vram"), "VRAM");
