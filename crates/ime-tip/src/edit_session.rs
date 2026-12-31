@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use protocol::CaretRect;
@@ -52,6 +52,7 @@ fn current_composition(
 
 #[implement(ITfEditSession)]
 pub struct CompositionEditSession {
+    active: Rc<Cell<bool>>,
     context: ITfContext,
     composition_slot: Rc<RefCell<Option<ITfComposition>>>,
     sink: ITfCompositionSink,
@@ -60,12 +61,14 @@ pub struct CompositionEditSession {
 
 impl CompositionEditSession {
     pub fn new(
+        active: Rc<Cell<bool>>,
         context: ITfContext,
         composition_slot: Rc<RefCell<Option<ITfComposition>>>,
         sink: ITfCompositionSink,
         action: EditAction,
     ) -> Self {
         Self {
+            active,
             context,
             composition_slot,
             sink,
@@ -148,6 +151,9 @@ impl CompositionEditSession {
 
 impl ITfEditSession_Impl for CompositionEditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
+        if !self.active.get() {
+            return Ok(());
+        }
         match &self.action {
             EditAction::UpdateComposition {
                 text,
@@ -184,6 +190,7 @@ impl ITfEditSession_Impl for CompositionEditSession_Impl {
 
                 // Let the host flush the commit before starting the next composition.
                 let next: ITfEditSession = CompositionEditSession::new(
+                    self.active.clone(),
                     self.context.clone(),
                     self.composition_slot.clone(),
                     self.sink.clone(),
