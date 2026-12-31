@@ -6,7 +6,15 @@ $exe = Join-Path $root "target\release\ime-engine.exe"
 $logDir = Join-Path $root "logs"
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 
-Stop-Process -Name "ime-engine" -Force -ErrorAction SilentlyContinue
+# Stop only the normal IME engine (preserve any `--sync-server` hub process on the same PC)
+$existing = Get-CimInstance Win32_Process -Filter "Name='ime-engine.exe'" -ErrorAction SilentlyContinue
+foreach ($p in $existing) {
+    $cmd = [string]$p.CommandLine
+    if ($cmd -match '(?i)(?:^|\s)--sync-server(?:\s|$)') {
+        continue
+    }
+    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+}
 Start-Sleep -Milliseconds 200
 
 $startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
