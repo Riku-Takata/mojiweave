@@ -124,10 +124,17 @@ impl EngineCore {
             let split = raw.trim_end_matches(|c: char| c.is_ascii_uppercase()).len();
             if split > 0 {
                 let before = &raw[..split];
-                let display = self.render_live_display(id, before, st.live_gen, context);
+                let mut display = self.render_live_display(id, before, st.live_gen, context);
+                let converted = display != smart_live_preview(before);
+                // The next uppercase character resolves a pending Japanese n.
+                // Preserve ASCII stems (e.g. English words ending in n).
+                if before.ends_with('n') && display.ends_with('n') && !display.is_ascii() {
+                    display.pop();
+                    display.push('ん');
+                }
                 st.prefixes.push(Prefix {
                     end: start + split,
-                    converted: display != smart_live_preview(before),
+                    converted,
                     display,
                 });
                 start += split;

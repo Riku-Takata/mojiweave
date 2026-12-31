@@ -1842,3 +1842,13 @@ fn split_conversion_excludes_marked_text_from_the_prompt_context() {
     }
     assert!(server.try_recv().unwrap().is_none());
 }
+
+#[test]
+fn acronym_boundary_resolves_a_pending_n_without_freezing_the_reading() {
+    let (_dir, core, server) = offline_core();
+    cache_piece(&core, "nihon", "日本");
+    send_str(&core, 1, "nihonXYZ");
+    assert_eq!(core.sessions.lock().unwrap()[&1].last_displayed, "にほんXYZ");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "日本XYZ");
+    assert!(server.try_recv().unwrap().is_none());
+}
