@@ -1,5 +1,8 @@
 # Offline IME regression checks
 
+For keystroke replay, known mismatches and optional model checks, see
+[the conversion quality guide](../../../docs/quality.md).
+
 Use only synthetic inputs. Each row in `conversion.tsv` has four tab-separated fields
 (group, romaji, expected candidate, maximum one-based rank). Add a row for each
 acceptable ranking requirement. Multiple rows for the same input check homophones.
