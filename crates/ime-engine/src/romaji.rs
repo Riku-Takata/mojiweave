@@ -298,8 +298,11 @@ pub fn smart_live_preview(raw: &str) -> String {
             .chars()
             .filter(|c| !c.is_ascii())
             .count();
-        // An initial "cr" cannot start a romaji syllable, even in longer words.
-        if leftover_ascii >= 1 && (kana_count <= 3 || raw.starts_with("cr")) {
+        // An initial English consonant cluster (e.g. "cr", "pr", "br", "st") cannot start a
+        // Japanese romaji syllable, even in longer words like "creative" or "profile".
+        if leftover_ascii >= 1
+            && (kana_count <= 3 || starts_with_english_consonant_cluster(raw))
+        {
             return raw.to_string();
         }
     }
@@ -366,6 +369,37 @@ pub fn hiragana_to_katakana(input: &str) -> String {
 
 fn is_consonant(b: u8) -> bool {
     b.is_ascii_lowercase() && !matches!(b, b'a' | b'i' | b'u' | b'e' | b'o')
+}
+
+/// Returns `true` when `raw` starts with a 2-letter English onset cluster that cannot start a
+/// Japanese romaji syllable (e.g. `creative`, `profile`, `browser`, `status`, `branch`).
+fn starts_with_english_consonant_cluster(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2
+        && matches!(
+            &bytes[..2],
+            b"bl"
+                | b"br"
+                | b"cl"
+                | b"cr"
+                | b"dr"
+                | b"fl"
+                | b"fr"
+                | b"gl"
+                | b"gr"
+                | b"pl"
+                | b"pr"
+                | b"sc"
+                | b"sk"
+                | b"sl"
+                | b"sm"
+                | b"sn"
+                | b"sp"
+                | b"st"
+                | b"sw"
+                | b"tr"
+                | b"tw"
+        )
 }
 
 fn match_table(s: &str) -> Option<(&'static str, usize)> {
@@ -601,6 +635,10 @@ mod tests {
             ("PCno", "PCの"),
             ("APIwo", "APIを"),
             ("creative", "creative"),
+            ("profile", "profile"),
+            ("browser", "browser"),
+            ("project", "project"),
+            ("status", "status"),
             ("docker", "docker"),
             ("commit", "commit"),
             ("python", "python"),
