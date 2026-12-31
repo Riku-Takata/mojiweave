@@ -1,7 +1,7 @@
 use super::state::{ClauseState, SessionState, FALLBACK_WAIT};
 use super::EngineCore;
 use crate::romaji::{
-    canonical_acronym, romaji_to_hiragana, smart_live_preview, starts_with_particle,
+    canonical_acronym, inline_term, is_ascii_literal, romaji_to_hiragana, smart_live_preview, starts_with_particle,
 };
 use protocol::{Candidate, CandidateKind, ContextSnapshot};
 use std::time::Instant;
@@ -32,7 +32,13 @@ fn boundary(raw: &str) -> bool {
 // Recognize lowercase abbreviations at explicit word boundaries. A reading
 // inside an ordinary word (e.g. the end of "hajime") must stay Japanese.
 fn leading_term(raw: &str) -> Option<(usize, String)> {
+    if let Some((len, term)) = inline_term(raw, "") {
+        return Some((len, term.to_owned()));
+    }
     let upper = raw.bytes().take_while(u8::is_ascii_uppercase).count();
+    if raw[upper..].starts_with('-') && upper >= 2 {
+        return None;
+    }
     if upper >= 2 {
         return Some((upper, raw[..upper].to_owned()));
     }
@@ -113,16 +119,19 @@ impl EngineCore {
                     .snippets
                     .lookup(&st.raw_buffer, &romaji_to_hiragana(&st.raw_buffer))
                     .is_empty());
-        if local || st.raw_buffer.contains([' ', '/', '_', ':']) {
+        if local || is_ascii_literal(&st.raw_buffer) || st.raw_buffer.contains([' ', '/', '_', ':']) {
             if old_start > 0 {
                 st.live_gen = st.live_gen.wrapping_add(1);
             }
             st.prefixes.clear();
             return smart_live_preview(&st.raw_buffer);
         }
-        // An uppercase run may start immediately after Japanese without punctuation.
-        if ch_is_uppercase_run(raw) {
-            let split = raw.trim_end_matches(|c: char| c.is_ascii_uppercase()).len();
+        // A mixed-case term can start inside a kana sequence, including after a particle.
+        let split = raw.char_indices().skip(1).find_map(|(index, _)| {
+            inline_term(&raw[index..], &raw[..index]).map(|_| index)
+        });
+        if split.is_some() || (ch_is_uppercase_run(raw) && inline_term(raw, "").is_none()) {
+            let split = split.unwrap_or_else(|| raw.trim_end_matches(|c: char| c.is_ascii_uppercase()).len());
             if split > 0 {
                 let before = &raw[..split];
                 let mut display = self.render_live_display(id, before, st.live_gen, context);
@@ -151,6 +160,18 @@ impl EngineCore {
                     converted: true,
                 });
             }
+        }
+        // Preserve the particle before a recognized noun. For example,
+        // passing でもじ as a single reading can produce 絵文字.
+        if ["demoji", "dekeisan"].iter().any(|s| st.raw_buffer[start..].starts_with(s))
+            && st.prefixes.last().is_some_and(|p| p.converted && p.display.is_ascii())
+        {
+            start += 2;
+            st.prefixes.push(Prefix {
+                end: start,
+                display: "で".to_owned(),
+                converted: true,
+            });
         }
         if start != old_start {
             st.live_gen = st.live_gen.wrapping_add(1);

@@ -165,8 +165,14 @@ fn offline() {
         let before = shown(&engine, 1);
         cache_piece(&engine, "kanji", "漢字");
         cache_piece(&engine, "kyouha", "今日は");
+        // Seed both the old unsplit reading and the new segment. Cancellation
+        // must restore the preedit even when the new segment is also wrong.
         cache_piece(&engine, "demojiwonyuuryokusuru", "絵文字を入力する");
-        let _converted = display(send_vk(&engine, 1, VK_SPACE));
+        cache_piece(&engine, "mojiwonyuuryokusuru", "文字を入力する");
+        let converted = display(send_vk(&engine, 1, VK_SPACE));
+        if raw.starts_with("kyouha") {
+            assert_eq!(converted, "今日はOSで文字を入力する");
+        }
         let restored = display(send_vk(&engine, 1, VK_ESCAPE));
         report.observe("escape", raw, &before, &restored);
         report.observe("cancel_commit", raw, &before, &commit(&engine, 1));
