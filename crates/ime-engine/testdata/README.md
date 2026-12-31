@@ -3,6 +3,11 @@
 For keystroke replay, known mismatches and optional model checks, see
 [the conversion quality guide](../../../docs/quality.md).
 
+Each row in `composition.tsv` records one key and the expected preedit text after
+that key. Workspace tests check the engine with a miniature dictionary and replay
+the same updates over a Windows named pipe up to the TSF edit action. Windows CI
+also checks the underline attributes for input and the active clause.
+
 Use only synthetic inputs. Each row in `conversion.tsv` has four tab-separated fields
 (group, romaji, expected candidate, maximum one-based rank). Add a row for each
 acceptable ranking requirement. Multiple rows for the same input check homophones.

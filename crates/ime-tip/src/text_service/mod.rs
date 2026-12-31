@@ -83,6 +83,20 @@ pub struct TextService {
     composition: Rc<RefCell<Option<ITfComposition>>>,
 }
 
+pub(crate) fn composition_update(
+    text: String,
+    active_clause_utf16: Option<(usize, usize)>,
+    input_atom: u32,
+    target_atom: u32,
+) -> EditAction {
+    EditAction::UpdateComposition {
+        text,
+        active_clause_utf16,
+        input_atom,
+        target_atom,
+    }
+}
+
 impl TextService {
     pub fn new() -> Self {
         dll_add_ref();
@@ -246,12 +260,7 @@ impl TextService {
                 self.request_edit(
                     context,
                     sink,
-                    EditAction::UpdateComposition {
-                        text: display_text,
-                        active_clause_utf16,
-                        input_atom,
-                        target_atom,
-                    },
+                    composition_update(display_text, active_clause_utf16, input_atom, target_atom),
                 )?;
                 Ok(TRUE)
             }

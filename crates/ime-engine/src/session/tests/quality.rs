@@ -44,6 +44,29 @@ fn preview_engine() -> (TempDir, EngineCore, tiny_http::Server) {
     (dir, core, server)
 }
 
+#[test]
+fn composition_updates_on_each_keystroke() {
+    let (_dir, core, _server) = preview_engine();
+    let steps = include_str!("../../../testdata/composition.tsv");
+    assert_eq!(steps.lines().count(), 10);
+    for step in steps.lines() {
+        let (key, want) = step.split_once('\t').unwrap();
+        let ch = key.parse::<char>().unwrap();
+        let response = core.handle(EngineRequest::KeyDown {
+            session_id: 1,
+            vkey: ch.to_ascii_uppercase() as u16,
+            ch: Some(ch),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot::default(),
+        });
+        assert_eq!(display(response), want, "after {ch}");
+    }
+    assert_eq!(display(send_vk(&core, 1, VK_BACK)), "じどうほか");
+    assert_eq!(commit(&core, 1), "じどうほか");
+}
+
 fn shown(core: &EngineCore, id: u64) -> String {
     core.sessions.lock().unwrap()[&id].last_displayed.clone()
 }
