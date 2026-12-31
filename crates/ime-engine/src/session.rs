@@ -45,6 +45,11 @@ fn split_punctuation(text: &str) -> (&str, &str) {
     text.split_at(body.len())
 }
 
+fn split_learned_punctuation(text: &str) -> (&str, &str) {
+    let body = text.trim_end_matches(['。', '、', '！', '？', '!', '?']);
+    text.split_at(body.len())
+}
+
 fn restore_punctuation(text: &str, suffix: &str) -> String {
     if suffix.is_empty() || text.is_empty() {
         return text.to_owned();
@@ -457,6 +462,20 @@ impl EngineCore {
             .profiler
             .live_preview(raw, &self.snippets.private_values())
         {
+            if self.live_convert_enabled {
+                if let Ok(cache) = self.live_cache.lock() {
+                    if let Some(entry) = cache.get(&session_id) {
+                        if entry.generation == generation
+                            && entry.raw_prefix == raw
+                            && entry.converted_prefix.starts_with(
+                                learned.trim_end_matches(|c: char| !c.is_ascii_alphabetic()),
+                            )
+                        {
+                            return entry.converted_prefix.clone();
+                        }
+                    }
+                }
+            }
             return learned;
         }
         // Never apply Japanese live kanji conversion to English/code input
@@ -517,21 +536,28 @@ impl EngineCore {
             return;
         }
 
-        let preview = smart_live_preview(raw);
-        if preview == raw {
+        let private = self.snippets.private_values();
+        let learned = self.profiler.live_preview(raw, &private);
+        if learned.is_none() && smart_live_preview(raw) == raw {
             return;
         }
         let hira = romaji_to_hiragana(raw);
         if !Self::is_safe_live_boundary(&hira)
             || !self.snippets.lookup(raw, &hira).is_empty()
-            || self.snippets.private_values().contains_in(raw)
+            || private.contains_in(raw)
         {
             return;
         }
+        let split = if learned.is_some() {
+            split_learned_punctuation
+        } else {
+            split_punctuation
+        };
+        let hira = learned.unwrap_or(hira);
         let tail_start = hira
             .rfind(|c: char| c.is_ascii_alphabetic())
             .map_or(0, |index| index + 1);
-        let kata = hiragana_to_katakana(split_punctuation(&hira[tail_start..]).0);
+        let kata = hiragana_to_katakana(split(&hira[tail_start..]).0);
         if kata.is_empty() {
             return;
         }
@@ -556,7 +582,7 @@ impl EngineCore {
         std::thread::spawn(move || {
             if let Some((converted, _elapsed)) = llm.convert_zenz("live_zenz", &ctx, &kata) {
                 let (prefix, tail) = hira.split_at(tail_start);
-                let converted = restore_punctuation(&converted, split_punctuation(tail).1);
+                let converted = restore_punctuation(&converted, split(tail).1);
                 // Truncation guard: reject suspiciously short outputs (< 30% of kana length)
                 // so a truncated live conversion can never hide the tail of a long sentence.
                 if !Self::is_complete_live_result(tail, &converted) {
@@ -1300,6 +1326,60 @@ impl EngineCore {
         }
     }
 
+    fn learned_clauses(
+        &self,
+        context: &ContextSnapshot,
+        raw: &str,
+        preview: String,
+        live_session: Option<(u64, u64)>,
+    ) -> Vec<ClauseState> {
+        let fallback = live_session.map_or_else(
+            || preview.clone(),
+            |(id, generation)| self.render_live_display(id, raw, generation, context),
+        );
+        let (body, suffix) = split_learned_punctuation(&preview);
+        let deadline = Instant::now() + INTERACTIVE_WAIT;
+        let mut converted = String::new();
+        let mut rest = body;
+        while !rest.is_empty() {
+            let ascii = rest.as_bytes()[0].is_ascii_alphabetic();
+            let end = rest
+                .find(|c: char| c.is_ascii_alphabetic() != ascii)
+                .unwrap_or(rest.len());
+            let (part, tail) = rest.split_at(end);
+            if ascii {
+                converted.push_str(part);
+            } else {
+                let kata = hiragana_to_katakana(part);
+                let llm = self.llm.clone();
+                let ctx = context.clone();
+                let result = self
+                    .start_interactive(move || llm.convert_zenz("zenz", &ctx, &kata))
+                    .and_then(|rx| {
+                        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                            .ok()
+                    })
+                    .flatten();
+                let Some((text, _)) =
+                    result.filter(|(text, _)| Self::is_complete_live_result(part, text))
+                else {
+                    converted = fallback.trim_end_matches(suffix).to_owned();
+                    break;
+                };
+                converted.push_str(&text);
+            }
+            rest = tail;
+        }
+        let mut clause = ClauseState::new(Candidate {
+            text: restore_punctuation(&converted, suffix),
+            label: CandidateKind::AiBest,
+            learned: false,
+        });
+        clause.push_unique(preview, CandidateKind::Hiragana);
+        clause.push_unique(raw.to_owned(), CandidateKind::RawAscii);
+        vec![clause]
+    }
+
     fn build_initial_clauses(
         &self,
         context: &ContextSnapshot,
@@ -1367,6 +1447,11 @@ impl EngineCore {
             return self.name_clauses(&hira);
         }
         let exact_learned = self.profiler.lookup_exact(raw, &private);
+        if exact_learned.is_empty() {
+            if let Some(preview) = self.profiler.live_preview(raw, &private) {
+                return self.learned_clauses(context, raw, preview, live_session);
+            }
+        }
         let profile_snippet = self.profiler.format_for_prompt(&private, raw);
         let cache_key = Self::cache_key(context, raw);
 
@@ -1764,6 +1849,56 @@ mod tests {
     }
 
     #[test]
+    fn learned_english_survives_space_conversion() {
+        let (_dir, core, server) = mock_core(true);
+        for _ in 0..2 {
+            core.profiler.record_commit(1, "issue", "Issue");
+            core.profiler.record_commit(1, "gmail", "Gmail");
+        }
+        let worker = std::thread::spawn(move || {
+            for text in [
+                "調査して",
+                "にできるなら",
+                "に返信が来ているので確認してください",
+                "に返信が来ているので確認してください",
+            ] {
+                let req = server
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(req.url(), "/zenz");
+                req.respond(tiny_http::Response::from_string(
+                    serde_json::json!({"choices":[{"text":text}]}).to_string(),
+                ))
+                .unwrap();
+            }
+        });
+        let context = ContextSnapshot::default();
+        for (raw, expected) in [
+            ("chousasiteissuenidekirunara", "調査してIssueにできるなら"),
+            (
+                "gmailnihennshingakiteirunodekakuninnshitekudasai.",
+                "Gmailに返信が来ているので確認してください。",
+            ),
+        ] {
+            let clauses = core.build_initial_clauses(&context, raw, false, None);
+            assert_eq!(clauses[0].current_text(), expected);
+        }
+        let raw = "gmailnihennshingakiteirunodekakuninnshitekudasai.";
+        core.maybe_spawn_live_convert(1, raw, 1, &context);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while core.live_cache.lock().unwrap().get(&1).is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            core.render_live_display(1, raw, 1, &context),
+            "Gmailに返信が来ているので確認してください。"
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn mixed_ascii_waits_for_slow_segmented_conversion() {
         let (_dir, core, server) = mock_core(true);
         let worker = std::thread::spawn(move || {
@@ -1872,6 +2007,11 @@ mod tests {
         assert_eq!(render("issue"), "Issue");
         assert_eq!(render("issuewo"), "Issueを");
         assert_eq!(render("issuewodasu"), "Issueをだす");
+        assert_eq!(
+            render("chousasiteissuenidekirunara"),
+            "ちょうさしてIssueにできるなら"
+        );
+        assert_eq!(render("kissueni"), "きっすえに");
         assert_eq!(render("issueka"), "いっすえか");
         assert!(core.profiler.delete_entry("issue", "Issue"));
         assert_eq!(render("issuewo"), "いっすえを");
@@ -2023,7 +2163,12 @@ mod tests {
     fn initial_conversion_clears_missing_caret() {
         let (_dir, core, _server) = offline_core();
         send_str(&core, 1, "ka");
-        core.sessions.lock().unwrap().get_mut(&1).unwrap().caret_rect = Some(CaretRect {
+        core.sessions
+            .lock()
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .caret_rect = Some(CaretRect {
             left: -800,
             top: 100,
             right: -799,
