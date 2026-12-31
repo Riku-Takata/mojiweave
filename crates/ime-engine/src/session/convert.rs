@@ -15,6 +15,72 @@ use super::state::{
 use super::EngineCore;
 
 impl EngineCore {
+    /// Preserve unrelated clauses even when the model splits a name across rows.
+    fn restore_names_in_clauses(&self, raw: &str, segments: &mut Vec<String>) {
+        let private = self.snippets.private_values();
+        if private.contains_in(raw) {
+            return;
+        }
+        for key in self.profiler.embedded_readings(raw, &private) {
+            let reading = romaji_to_hiragana(&key);
+            let Some((surnames, given)) = self.lexicon.split_name(&reading) else {
+                continue;
+            };
+            let Some(preferred) = self.profiler.lookup_exact(&key, &private).into_iter().next()
+            else {
+                continue;
+            };
+            if !self.lexicon.matches_name(&reading, &preferred) {
+                continue;
+            }
+            let joined = segments.concat();
+            if joined.contains(&preferred) && raw.matches(&key).count() == 1 {
+                continue;
+            }
+            let mut found = joined.find(&reading).map(|start| (start, reading.len()));
+            for surname in surnames {
+                if !joined.contains(surname) {
+                    continue;
+                }
+                for name in &given {
+                    let variant = format!("{surname}{name}");
+                    if variant == preferred {
+                        continue;
+                    }
+                    if let Some(start) = joined.find(&variant) {
+                        if found.is_none_or(|(_, len)| variant.len() > len) {
+                            found = Some((start, variant.len()));
+                        }
+                    }
+                }
+            }
+            let Some((start, length)) = found else {
+                continue;
+            };
+            let mut offset = 0;
+            for segment in segments.iter_mut() {
+                let end = offset + segment.len();
+                if end > start && offset < start + length {
+                    let from = start.saturating_sub(offset);
+                    let to = (start + length).min(end) - offset;
+                    let replacement = if offset <= start { &preferred } else { "" };
+                    segment.replace_range(from..to, replacement);
+                }
+                offset = end;
+            }
+            segments.retain(|segment| !segment.is_empty());
+        }
+    }
+
+    pub(super) fn restore_names(&self, raw: &str, text: &str) -> String {
+        if raw.len() < 5 || text.is_ascii() {
+            return text.to_owned();
+        }
+        let mut segments = vec![text.to_owned()];
+        self.restore_names_in_clauses(raw, &mut segments);
+        segments.concat()
+    }
+
     pub(super) fn name_clauses(&self, reading: &str) -> Vec<ClauseState> {
         pub(super) fn clause(values: Vec<&str>) -> ClauseState {
             let mut result = ClauseState::new(Candidate {
@@ -141,11 +207,12 @@ impl EngineCore {
         names_only: bool,
         live_session: Option<(u64, u64)>,
     ) -> Vec<ClauseState> {
-        let hira = romaji_to_hiragana(raw);
+        let literal = romaji_to_hiragana(raw);
+        let hira = crate::romaji::correct_endings(&literal);
         let kata = hiragana_to_katakana(&hira);
 
         // 0. Local-only private snippets (0ms, NEVER sent over the network to any LLM!)
-        let private_hits = self.snippets.lookup(raw, &hira);
+        let private_hits = self.snippets.lookup(raw, &literal);
         if !private_hits.is_empty() {
             let mut clause = ClauseState::new(Candidate {
                 text: private_hits[0].clone(),
@@ -172,7 +239,12 @@ impl EngineCore {
             clause.fetched_alts = true;
             return vec![clause];
         }
-        let (body, _) = split_punctuation(raw);
+        let corrected_raw = if literal != hira {
+            crate::romaji::correct_raw_endings(raw)
+        } else {
+            raw.to_owned()
+        };
+        let (body, _) = split_punctuation(&corrected_raw);
         let (reading, suffix) = split_punctuation(&hira);
         if body.is_empty() {
             let mut clause = ClauseState::new(Candidate {
@@ -331,6 +403,13 @@ impl EngineCore {
             )
         };
 
+        let mut segments = segments;
+        self.restore_names_in_clauses(raw, &mut segments);
+        if literal != hira {
+            for segment in &mut segments {
+                *segment = crate::romaji::correct_endings(segment);
+            }
+        }
         if let Some(fallback) = learned_fallback {
             if !preserves_learned(&segments) {
                 return fallback;
@@ -389,6 +468,12 @@ impl EngineCore {
             pending_alts: None,
         };
         for text in exact_learned {
+            let text = self.restore_names(raw, &text);
+            let text = if literal != hira {
+                crate::romaji::correct_endings(&text)
+            } else {
+                text
+            };
             clause.push_unique_learned(text, CandidateKind::AiBest);
         }
         for person in people {
@@ -396,10 +481,15 @@ impl EngineCore {
         }
         clause.push_unique(segments.concat(), CandidateKind::AiBest);
         for alt in extra_candidates {
-            clause.push_unique(alt, CandidateKind::Kanji);
+            clause.push_unique(self.restore_names(raw, &alt), CandidateKind::Kanji);
         }
         if let Some((text, _)) = zenz_res {
-            clause.push_unique(text, CandidateKind::Kanji);
+            let text = if literal != hira {
+                crate::romaji::correct_endings(&text)
+            } else {
+                text
+            };
+            clause.push_unique(self.restore_names(raw, &text), CandidateKind::Kanji);
         }
         for text in self.lexicon.lookup(reading, "word") {
             clause.push_unique(restore_punctuation(text, suffix), CandidateKind::Kanji);
@@ -430,6 +520,7 @@ impl EngineCore {
             clause.push_unique(preview, CandidateKind::RawAscii);
         } else {
             clause.push_unique(hira.clone(), CandidateKind::Hiragana);
+            clause.push_unique(literal, CandidateKind::Hiragana);
             clause.push_unique(kata, CandidateKind::Katakana);
         }
         clause.push_unique(raw.to_string(), CandidateKind::RawAscii);

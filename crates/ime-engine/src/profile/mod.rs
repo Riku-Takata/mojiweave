@@ -314,6 +314,34 @@ impl UserProfiler {
             .collect()
     }
 
+    /// Only consider complete, previously confirmed readings in a longer input.
+    pub fn embedded_readings(&self, raw: &str, private: &PrivateValues) -> Vec<String> {
+        let Ok(map) = self.entries.lock() else { return vec![] };
+        let mut readings = Vec::new();
+        for entry in map.values() {
+            if entry.raw.len() < 4 || entry.raw.len() >= raw.len()
+                || !entry.raw.bytes().all(|b| b.is_ascii_lowercase())
+                || !entry.is_active() || !entry.is_shareable(private)
+            {
+                continue;
+            }
+            if raw.match_indices(&entry.raw).any(|(offset, _)| {
+                let before = &raw[..offset];
+                let after = &raw[offset + entry.raw.len()..];
+                (before.is_empty() || before.ends_with(['a', 'i', 'u', 'e', 'o', '.', ',', '!', '?']))
+                    && (after.is_empty() || after.starts_with(['.', ',', '!', '?'])
+                        || crate::romaji::starts_with_particle(after)
+                        || after.starts_with("desu") || after.starts_with("deesu")
+                        || after.starts_with("san") || after.starts_with("sama"))
+            }) {
+                readings.push(entry.raw.clone());
+            }
+        }
+        readings.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        readings.dedup();
+        readings
+    }
+
     pub fn live_preview(&self, raw: &str, private: &PrivateValues) -> Option<String> {
         let body = raw.trim_end_matches(['.', ',', '!', '?']);
         if !body.bytes().all(|b| b.is_ascii_alphabetic()) || private.contains_in(raw) {

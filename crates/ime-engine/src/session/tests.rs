@@ -777,6 +777,41 @@ fn legacy_profile_and_context_are_filtered_before_http_and_storage() {
 }
 
 #[test]
+fn confirmed_name_is_restored_inside_a_sentence_and_across_clauses() {
+    let (_dir, mut core, server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data(
+        "はな\tgiven\t華\t花\nやまだ\tsurname\t山田\n".into(),
+    ));
+    core.profiler.record_commit(1, "yamadahana", "山田花");
+    let raw = "watashihayamadahanadesu";
+    let reply = reply_once(server, "私は|山田|華です");
+    send_str(&core, 1, raw);
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "私は山田花です");
+    assert_eq!(display(send_vk(&core, 1, VK_RIGHT)), "私は山田花です");
+    reply.join().unwrap();
+    assert_eq!(core.restore_names("hanadesu", "華です"), "華です");
+    assert_eq!(core.restore_names(raw, "私はやまだはなです"), "私は山田花です");
+    assert_eq!(core.restore_names(raw, "私は山田華です。華もいます"), "私は山田花です。華もいます");
+}
+
+#[test]
+fn repeated_vowel_in_polite_ending_is_corrected_before_conversion() {
+    let (_dir, core, server) = offline_core();
+    let raw = "narundeesuyone";
+    send_str(&core, 1, raw);
+    assert_eq!(core.render_live_display(1, raw, 1, &ContextSnapshot::default()), "なるんですよね");
+    let reply = reply_once(server, "なるんでえすよね");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "なるんですよね");
+    let request = reply.join().unwrap();
+    assert!(request.contains("narundesuyone"));
+    assert!(request.contains("なるんですよね"));
+    assert_eq!(crate::romaji::correct_endings("でえすけ"), "でえすけ");
+    assert_eq!(crate::romaji::correct_endings("そうでえすね。行きまあす。"), "そうですね。行きます。");
+    assert_eq!(crate::romaji::correct_raw_endings("deesuke.deesuyone"), "deesuke.desuyone");
+    assert_eq!(crate::romaji::correct_raw_endings("deesuke"), "deesuke");
+}
+
+#[test]
 fn learned_name_wins_over_prefetch_only_for_the_complete_reading() {
     let (_dir, mut core, _server) = offline_core();
     core.lexicon = Arc::new(Lexicon::from_data(

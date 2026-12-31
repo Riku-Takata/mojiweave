@@ -73,18 +73,24 @@ impl EngineCore {
             if !still_latest {
                 return;
             }
-            let hira = romaji_to_hiragana(&raw_owned);
+            let literal = romaji_to_hiragana(&raw_owned);
+            let hira = crate::romaji::correct_endings(&literal);
             let private = snippets.private_values();
-            if private.contains_in(&raw_owned) || !snippets.lookup(&raw_owned, &hira).is_empty() {
+            if private.contains_in(&raw_owned) || !snippets.lookup(&raw_owned, &literal).is_empty() {
                 return;
             }
             private.clear_sensitive_fields(&mut ctx_owned);
             let profile_snippet = profiler.format_for_prompt(&private, &raw_owned);
+            let corrected_raw = if literal != hira {
+                crate::romaji::correct_raw_endings(&raw_owned)
+            } else {
+                raw_owned.clone()
+            };
             let (reading, suffix) = split_punctuation(&hira);
             if let Ok((mut res, elapsed)) = llm.convert_segmented(
                 "prefetch",
                 &ctx_owned,
-                split_punctuation(&raw_owned).0,
+                split_punctuation(&corrected_raw).0,
                 reading,
                 &profile_snippet,
             ) {
@@ -171,7 +177,15 @@ impl EngineCore {
         generation: u64,
         context: &ContextSnapshot,
     ) -> String {
-        let preview = smart_live_preview(raw);
+        let mut preview = smart_live_preview(raw);
+        let literal = romaji_to_hiragana(raw);
+        if self.snippets.lookup(raw, &literal).is_empty()
+            && !self.snippets.private_values().contains_in(raw)
+        {
+            if preview.contains("でえ") || preview.contains("まあ") {
+                preview = crate::romaji::correct_endings(&preview);
+            }
+        }
         if let Some(learned) = self
             .profiler
             .live_preview(raw, &self.snippets.private_values())
@@ -185,18 +199,18 @@ impl EngineCore {
                                 learned.trim_end_matches(|c: char| !c.is_ascii_alphabetic()),
                             )
                         {
-                            return entry.converted_prefix.clone();
+                            return self.restore_names(raw, &crate::romaji::correct_endings(&entry.converted_prefix));
                         }
                     }
                 }
             }
             return learned;
         }
-        // Never apply Japanese live kanji conversion to English/code input
+
         if preview == raw {
             return preview;
         }
-        if let Some(name) = self.learned_name_preview(raw, &romaji_to_hiragana(raw)) {
+        if let Some(name) = self.learned_name_preview(raw, &literal) {
             return name;
         }
         if self.live_convert_enabled {
@@ -207,12 +221,11 @@ impl EngineCore {
                 .ok()
                 .and_then(|mut cache| cache.get(&key).map(|(segments, _)| segments.concat()));
             if let Some(text) = prefetched {
-                let hira = romaji_to_hiragana(raw);
-                if Self::is_complete_live_result(&hira, &text)
-                    && self.snippets.lookup(raw, &hira).is_empty()
+                if Self::is_complete_live_result(&literal, &text)
+                    && self.snippets.lookup(raw, &literal).is_empty()
                     && !self.snippets.private_values().contains_in(raw)
                 {
-                    return text;
+                    return self.restore_names(raw, &crate::romaji::correct_endings(&text));
                 }
             }
         }
@@ -220,7 +233,7 @@ impl EngineCore {
             if let Some(entry) = cache.get(&session_id) {
                 if entry.generation == generation && !entry.raw_prefix.is_empty() {
                     if entry.raw_prefix == raw {
-                        return entry.converted_prefix.clone();
+                        return self.restore_names(raw, &crate::romaji::correct_endings(&entry.converted_prefix));
                     }
                     // Only stitch a prefix with a new tail if the prefix ended at a safe
                     // clause/particle boundary so mid-word predictions never duplicate syllables.
@@ -230,13 +243,13 @@ impl EngineCore {
                     {
                         // Keep the full input's Japanese/English classification for the tail.
                         if let Some(tail) = preview.strip_prefix(&prefix_kana) {
-                            return format!("{}{}", entry.converted_prefix, tail);
+                            return self.restore_names(raw, &format!("{}{}", entry.converted_prefix, tail));
                         }
                     }
                 }
             }
         }
-        preview
+        self.restore_names(raw, &preview)
     }
 
     /// Spawns a non-blocking background `zenz-v3.2-small` (~35-50ms) live kanji conversion
@@ -270,7 +283,7 @@ impl EngineCore {
         } else {
             split_punctuation
         };
-        let hira = learned.unwrap_or(hira);
+        let hira = learned.unwrap_or_else(|| crate::romaji::correct_endings(&hira));
         let tail_start = hira
             .rfind(|c: char| c.is_ascii_alphabetic())
             .map_or(0, |index| index + 1);
