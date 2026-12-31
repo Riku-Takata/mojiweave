@@ -174,7 +174,7 @@ mod tests {
                     matches!(req, EngineRequest::KeyDown { ch: Some(c), .. } if c == ['k','a'][n])
                 );
                 let reply = serde_json::json!({"UpdateComposition": {
-                    "display_text": ["k", "か"][n], "selected_index": 0,
+                    "display_text": (["k", "か"][n]), "selected_index": 0,
                     "candidates": [], "recovery": "checkpoint"
                 }});
                 writeln!(file, "{reply}").unwrap();

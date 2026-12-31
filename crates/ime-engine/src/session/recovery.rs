@@ -1,12 +1,12 @@
 //! Only the active input client holds this snapshot. It is never persisted,
 //! used as a prompt, or replayed as historical keystrokes.
-use super::{EngineCore, EngineRequest, EngineResponse, SessionState};
+use super::{EngineCore, EngineResponse, SessionState};
 use protocol::recovery::Resume;
 use protocol::ContextSnapshot;
 
 impl EngineCore {
     #[cfg(any(not(windows), test))]
-    pub(crate) fn recoverable_response(&self, req: EngineRequest) -> serde_json::Result<String> {
+    pub(crate) fn recoverable_response(&self, req: protocol::EngineRequest) -> serde_json::Result<String> {
         let id = req.session_id();
         self.response_with_snapshot(id, self.handle(req))
     }
