@@ -1955,7 +1955,6 @@ fn short_preview_respects_a_confirmed_homophone_and_keeps_space_options() {
     assert!(server.try_recv().unwrap().is_none());
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn recovery_rejects_mismatched_sessions_and_omits_surrounding_text() {
     let (_dir, core, server) = offline_core();
@@ -2023,4 +2022,143 @@ fn updater_cannot_take_an_exclusive_handle_during_composition() {
             .raw_os_error(),
         Some(32)
     );
+}
+
+// Exercise the very same NDJSON codec and client state machine used by TSF.
+// Each exchange can be cut off or routed to an entirely new engine.
+mod portable_recovery {
+    use super::*;
+    use protocol::recovery::CompositionClient;
+
+    fn key(vkey: u16, ch: Option<char>) -> EngineRequest {
+        EngineRequest::KeyDown {
+            session_id: u64::MAX - 1,
+            vkey,
+            ch,
+            shift: false,
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot::default(),
+        }
+    }
+
+    fn letter(ch: char) -> EngineRequest {
+        key(ch.to_ascii_uppercase() as u16, Some(ch))
+    }
+
+    fn exchange(core: &Arc<EngineCore>, line: &str) -> Option<String> {
+        let mut result = Vec::new();
+        crate::pipe_server::serve_stream(line.as_bytes(), &mut result, core.clone());
+        String::from_utf8(result).ok().filter(|s| !s.is_empty())
+    }
+
+    fn send(
+        client: &mut CompositionClient,
+        core: &Arc<EngineCore>,
+        request: EngineRequest,
+    ) -> EngineResponse {
+        client.send(&request, |line| exchange(core, line)).unwrap()
+    }
+
+    #[test]
+    fn stale_connection_restores_before_retrying_the_first_key() {
+        let (_a, old, _s1) = offline_core();
+        let (_b, new, _s2) = offline_core();
+        let (old, new) = (Arc::new(old), Arc::new(new));
+        let mut client = CompositionClient::default();
+        for c in "kyouha,XYZni".chars() {
+            send(&mut client, &old, letter(c));
+        }
+        let mut calls = 0;
+        let update = client
+            .send(&letter('k'), |line| {
+                calls += 1;
+                match calls {
+                    1 => None,
+                    2 => {
+                        assert!(protocol::recovery::Resume::from_line(line).is_some());
+                        exchange(&new, line)
+                    }
+                    _ => exchange(&new, line),
+                }
+            })
+            .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(display(update), "きょうは、XYZにk");
+        assert_eq!(
+            display(send(&mut client, &new, letter('a'))),
+            "きょうは、XYZにか"
+        );
+        assert_eq!(
+            display(send(&mut client, &new, key(VK_BACK, None))),
+            "きょうは、XYZに"
+        );
+        assert!(matches!(send(&mut client, &new, key(VK_RETURN, None)),
+            EngineResponse::Commit { text } if text == "きょうは、XYZに"));
+        client.disconnected();
+        assert!(matches!(
+            send(&mut client, &new, key(VK_ESCAPE, None)),
+            EngineResponse::PassThrough
+        ));
+    }
+
+    #[test]
+    fn outage_buffers_new_keys_and_skips_deleted_keys() {
+        let (_dir, core, _server) = offline_core();
+        let core = Arc::new(core);
+        let mut client = CompositionClient::default();
+        assert_eq!(display(client.send(&letter('k'), |_| None).unwrap()), "k");
+        assert_eq!(display(send(&mut client, &core, letter('a'))), "か");
+        for c in "nq".chars() {
+            client.send(&letter(c), |_| None).unwrap();
+        }
+        assert_eq!(
+            display(client.send(&key(VK_BACK, None), |_| None).unwrap()),
+            "かn"
+        );
+        assert_eq!(display(send(&mut client, &core, letter('a'))), "かな");
+        assert!(matches!(client.send(&key(VK_RETURN, None), |_| None),
+            Some(EngineResponse::Commit { text }) if text == "かな"));
+        assert_eq!(display(send(&mut client, &core, letter('i'))), "い");
+        assert!(matches!(
+            client.send(&key(VK_ESCAPE, None), |_| None),
+            Some(EngineResponse::Cancel)
+        ));
+        assert_eq!(display(send(&mut client, &core, letter('a'))), "あ");
+        client.send(
+            &EngineRequest::FocusChanged {
+                session_id: u64::MAX - 1,
+                focused: false,
+            },
+            |_| None,
+        );
+        assert_eq!(display(send(&mut client, &core, letter('u'))), "う");
+    }
+
+    #[test]
+    fn candidate_selection_survives_two_engine_replacements() {
+        let (_a, old, _s1) = offline_core();
+        let (_b, new, _s2) = offline_core();
+        let (_c, last, _s3) = offline_core();
+        old.conversion_cache.lock().unwrap().insert(
+            EngineCore::cache_key(&ContextSnapshot::default(), "hashi"),
+            (vec!["橋".into()], vec!["箸".into()]),
+        );
+        let (old, new, last) = (Arc::new(old), Arc::new(new), Arc::new(last));
+        let mut client = CompositionClient::default();
+        for c in "hashi".chars() {
+            send(&mut client, &old, letter(c));
+        }
+        assert_eq!(display(send(&mut client, &old, key(VK_SPACE, None))), "橋");
+        client.disconnected();
+        assert_eq!(display(send(&mut client, &new, key(VK_SPACE, None))), "箸");
+        client.disconnected();
+        assert!(matches!(send(&mut client, &last, key(VK_RETURN, None)),
+            EngineResponse::Commit { text } if text == "箸"));
+        client.disconnected();
+        assert!(matches!(
+            send(&mut client, &last, key(VK_RETURN, None)),
+            EngineResponse::PassThrough
+        ));
+    }
 }

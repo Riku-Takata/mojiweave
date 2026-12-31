@@ -1,3 +1,4 @@
+pub mod recovery;
 use serde::{Deserialize, Serialize};
 
 /// Named Pipe path used on Windows between `ime-tip` (TSF DLL) and `ime-engine` (local daemon).
@@ -115,6 +116,16 @@ pub enum EngineResponse {
 }
 
 impl EngineRequest {
+    pub fn session_id(&self) -> u64 {
+        match self {
+            EngineRequest::KeyDown { session_id, .. }
+            | EngineRequest::FocusChanged { session_id, .. }
+            | EngineRequest::Reset { session_id }
+            | EngineRequest::UndoLastCommit { session_id }
+            | EngineRequest::DeleteLearnedCandidate { session_id, .. } => *session_id,
+        }
+    }
+
     pub fn to_json_line(&self) -> Result<String, serde_json::Error> {
         let mut s = serde_json::to_string(self)?;
         s.push('\n');

@@ -57,7 +57,15 @@ try {
 
         $localHead = (& git rev-parse HEAD).Trim()
         $remoteHead = (& git rev-parse "origin/$Branch").Trim()
-        if ($localHead -eq $remoteHead -and !(Test-Path $pending)) {
+        # The previous updater may already have pulled this revision without
+        # installing the DLL. Track the applied client revision independently.
+        $tipDll = Join-Path $root "target\release\ai_ime_tip.dll"
+        $tipStamp = Join-Path $logDir "auto-sync.tip-revision"
+        $tipRevision = & git log -1 --format=%H "origin/$Branch" -- crates/ime-tip crates/protocol Cargo.lock Cargo.toml
+        if ($LASTEXITCODE -ne 0 -or !$tipRevision) { exit 1 }
+        $tipChanged = (Test-Path -LiteralPath $tipDll) -and (
+            !(Test-Path -LiteralPath $tipStamp) -or ((Get-Content $tipStamp -Raw).Trim() -ne $tipRevision))
+        if ($localHead -eq $remoteHead -and !(Test-Path $pending) -and !$tipChanged) {
             exit 0
         }
 
@@ -81,18 +89,10 @@ try {
         }
 
         $needsEngineRebuild = Test-Path $pending
-        $tipChanged = $false
         foreach ($f in $changedFiles) {
             if ($f -match '^(crates/ime-engine/|crates/protocol/|Cargo\.toml$|Cargo\.lock$)') {
                 $needsEngineRebuild = $true
             }
-            if ($f -match '^crates/ime-tip/') {
-                $tipChanged = $true
-            }
-        }
-
-        if ($tipChanged) {
-            Write-SyncLog "NOTICE: crates/ime-tip changed; rebuild ai_ime_tip.dll and re-register manually when convenient."
         }
 
         if ($needsEngineRebuild) {
@@ -180,6 +180,24 @@ try {
                 Write-SyncLog "BUILT: ime-engine.exe updated (engine was not running)."
             }
             Remove-Item -Path $pending -Force -ErrorAction SilentlyContinue
+        }
+        if ($tipChanged) {
+            if ($null -ne $installLock) { $installLock.Dispose(); $installLock = $null }
+            $stagingTarget = Join-Path $root "target\auto-sync-staging"
+            & cargo build --release --locked -p ime-tip --target-dir $stagingTarget
+            if ($LASTEXITCODE -ne 0) {
+                Write-SyncLog "ERROR: TSF build failed; will retry."
+                exit 1
+            }
+            $installed = & (Join-Path $PSScriptRoot "update-tip.ps1") `
+                -Staged (Join-Path $stagingTarget "release\ai_ime_tip.dll") `
+                -Installed $tipDll -LockPath (Join-Path $logDir "composition.lock")
+            if ($installed) {
+                Set-Content -Path $tipStamp -Value $tipRevision -Encoding ASCII
+                Write-SyncLog "UPDATED: release TSF DLL. Already running hosts load it when reopened."
+            } else {
+                Write-SyncLog "DEFERRED: release TSF DLL busy or unavailable; will retry."
+            }
         }
     } finally {
         if ($null -ne $installLock) { $installLock.Dispose() }

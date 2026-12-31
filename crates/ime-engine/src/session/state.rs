@@ -5,12 +5,12 @@ use std::time::Duration;
 use protocol::{Candidate, CandidateKind, CaretRect, ContextSnapshot};
 
 #[derive(Debug)]
-#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ClauseState {
     pub(super) candidates: Vec<Candidate>,
     pub(super) selected_index: usize,
     pub(super) fetched_alts: bool,
-    #[cfg_attr(target_os = "macos", serde(skip))]
+    #[serde(skip)]
     pub(super) pending_alts: Option<mpsc::Receiver<Vec<String>>>,
 }
 
@@ -75,30 +75,30 @@ pub(super) struct LiveCacheEntry {
 }
 
 #[derive(Default)]
-#[cfg_attr(target_os = "macos", derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct SessionState {
     pub(super) raw_buffer: String,
     pub(super) prefixes: Vec<super::composition::Prefix>,
-    #[cfg_attr(target_os = "macos", serde(skip))]
+    #[serde(skip)]
     pub(super) left_context: String,
-    #[cfg_attr(target_os = "macos", serde(skip))]
+    #[serde(skip)]
     pub(super) last_context: ContextSnapshot,
     /// The initial #1 AI proposal before the user cycled/changed candidates (for DPO logging).
-    #[cfg_attr(target_os = "macos", serde(skip))]
+    #[serde(skip)]
     pub(super) initial_ai_proposal: Option<String>,
-    #[cfg_attr(target_os = "macos", serde(skip))]
+    #[serde(skip)]
     pub(super) caret_rect: Option<CaretRect>,
     pub(super) converting: bool,
     pub(super) clauses: Vec<ClauseState>,
     pub(super) active_clause: usize,
-    #[cfg_attr(target_os = "macos", serde(skip))]
+    #[serde(skip)]
     pub(super) live_gen: u64,
-    #[cfg_attr(target_os = "macos", serde(skip))]
+    #[serde(skip)]
     pub(super) pending_request: Option<Arc<()>>,
     /// Exact pre-conversion text most recently displayed to the user (WYSIWYG Enter commit).
     pub(super) last_displayed: String,
     /// Most recent commit `(raw_buffer, committed_text)` for `Ctrl+Backspace` undo.
-    #[cfg_attr(target_os = "macos", serde(skip))]
+    #[serde(skip)]
     pub(super) last_commit: Option<(String, String)>,
 }
 
