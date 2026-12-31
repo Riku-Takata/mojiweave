@@ -10,6 +10,17 @@ use super::state::{
 use super::EngineCore;
 
 impl EngineCore {
+    fn learned_name_preview(&self, raw: &str, reading: &str) -> Option<String> {
+        if !raw.bytes().all(|b| b.is_ascii_lowercase())
+            || !self.snippets.lookup(raw, reading).is_empty()
+        {
+            return None;
+        }
+        let private = self.snippets.private_values();
+        let top = self.profiler.lookup_exact(raw, &private).into_iter().next()?;
+        self.lexicon.matches_name(reading, &top).then_some(top)
+    }
+
     /// Prefetch at safe boundaries or after a 180ms pause while `gemma4:12b`
     /// is warm in VRAM, pre-computes the conversion in background so `Space` hits in ~0ms!
     pub(super) fn schedule_speculative_prefetch(&self, session_id: u64, raw: &str, context: &ContextSnapshot) {
@@ -17,7 +28,9 @@ impl EngineCore {
             return;
         }
         let hira = romaji_to_hiragana(raw);
-        if !self.snippets.lookup(raw, &hira).is_empty() {
+        if !self.snippets.lookup(raw, &hira).is_empty()
+            || self.learned_name_preview(raw, &hira).is_some()
+        {
             return;
         }
         let (body, _) = split_punctuation(raw);
@@ -182,6 +195,9 @@ impl EngineCore {
         // Never apply Japanese live kanji conversion to English/code input
         if preview == raw {
             return preview;
+        }
+        if let Some(name) = self.learned_name_preview(raw, &romaji_to_hiragana(raw)) {
+            return name;
         }
         if self.live_convert_enabled {
             let key = Self::cache_key(context, raw);

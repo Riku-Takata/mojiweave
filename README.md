@@ -90,7 +90,7 @@ MojiWeave は「打鍵時の 0ms レスポンス」と「文脈を踏まえた�
    - 先読みキャッシュがあれば 0ms で取得。
    - キャッシュミス時は、**`gemma4:12b`（文脈・アプリ名・学習済み語彙上位 40 件付き分節変換）** と **`zenz-v3.2-small`（かな漢字変換）** を並列実行します。
 4. **ローカル辞書・学習語彙・記号の統合**:
-   - 単文節では `user_profile.json` の完全一致学習語彙、ローカル辞書（JMdict / JMnedict）の人名・同音異義語、Google Mozc 由来の顔文字（366 種）・絵文字（1,925 種）、ひらがな・カタカナ・生英字を候補リストに統合します。
+   - 単文節では `user_profile.json` の完全一致学習語彙、ローカル辞書（JMdict / JMnedict / KANJIDIC2）の人名・同音異義語、Google Mozc 由来の顔文字（366 種）・絵文字（1,925 種）、ひらがな・カタカナ・生英字を候補リストに統合します。
    - 複数文節では `←` / `→` で文節を移動し、該当文節で再度 `Space` / `↓` を押すと、前後文脈と辞書読みヒント付きの文節別代替候補（`convert_clause_alternatives`）を取得します。
 
 ### 3. 確定・キャンセル時の自動学習
@@ -213,17 +213,21 @@ flowchart LR
 - `nya` は「にゃ」、`nnya` は「んや」、`nnnya` は「んにゃ」です（`konnyaku` →「こんやく」、`konnnyaku` →「こんにゃく」）。
 - `kanji` のように次が通常の子音なら、`n` は 1 つで「ん」になります。
 
+漢字の音読み・訓読みからも候補を追加します。文節変換では辞書の候補を21件で打ち切らず、重複を除いてページ送りで表示します。
+
 ### 人名変換（`Tab`）
+
+確定履歴の最上位が辞書にある人名または姓と名の組み合わせに一致すると、読みを打ち終えた時点でその表記を表示します。
 - `Space` の通常変換でも著名人等のフルネームや一般語の同音異義語を補完します。
 - 姓名を組み合わせて変換したいときは読みを入力し、変換前に `Tab` を押します。`↑`/`↓` で姓を選び、`→` で名へ移り、`↑`/`↓` で選んで `Enter` で確定します（数字キーやクリックでは選択後に次の文節へ進み、最後の文節で確定）。
 - 姓名分割は合計 4〜16 文字・各 2 文字以上で姓の最長一致を採用します。なお `Tab` は秘密入力モードではありません。
 
-### 辞書の導入と更新（JMdict / JMnedict）
+### 辞書の導入と更新（JMdict / JMnedict / KANJIDIC2）
 - **macOS**: `./macos/build-and-install.sh` が初回に Python 3 で辞書を取得し、端末内で `data/lexicon.tsv` を生成します。自動取得を省く場合は `MOJIWEAVE_DOWNLOAD_LEXICON=0` を指定します（辞書なしでも通常変換は動作します）。更新時は `python3 scripts/build_lexicon.py` 後に再インストールします。
 - **Windows**: リポジトリ直下で `python scripts/build_lexicon.py` を実行後、エンジンを再起動します。
-- 取得済みの `JMdict_e.gz` と `JMnedict.xml.gz` がある場合は `--source-dir` で指定できます。
+- 取得済みの `JMdict_e.gz` と `JMnedict.xml.gz` がある場合は `--source-dir` で指定できます。同じ場所に `kanjidic2.xml.gz` があれば音読み・訓読みも取り込みます。
 
-> `data/lexicon.tsv` は [JMdict](https://www.edrdg.org/jmdict/j_jmdict.html) と [JMnedict](https://www.edrdg.org/enamdict/enamdict_doc.html) からの派生データ（Git 管理外）です。原辞書の著作権は Electronic Dictionary Research and Development Group に帰属し、[EDRDG の利用条件](https://www.edrdg.org/edrdg/licence.html) と [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) が適用されます。
+> `data/lexicon.tsv` は [JMdict](https://www.edrdg.org/jmdict/j_jmdict.html) 、[JMnedict](https://www.edrdg.org/enamdict/enamdict_doc.html)、[KANJIDIC2](https://www.edrdg.org/kanjidic/kanjidic2.html) からの派生データ（Git 管理外）です。原辞書の著作権は Electronic Dictionary Research and Development Group に帰属し、[EDRDG の利用条件](https://www.edrdg.org/edrdg/licence.html) と [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) が適用されます。
 
 ---
 
@@ -459,4 +463,4 @@ Mac・Windows 双方で開発・利用する場合、`main` ブランチがク�
 ### ライセンス・謝辞
 - 本プロジェクトのソースコードは [MIT License](LICENSE) の下で公開しています。
 - `data/emoticon.tsv` および `data/emoji_data.tsv` は [google/mozc](https://github.com/google/mozc)（BSD-3-Clause License）のオープンソース辞書データを利用しています。
-- ローカル辞書（`data/lexicon.tsv`）の生成元データには [EDRDG](https://www.edrdg.org/) の JMdict / JMnedict（CC BY-SA 4.0）を利用しています。
+- ローカル辞書（`data/lexicon.tsv`）の生成元データには [EDRDG](https://www.edrdg.org/) の JMdict / JMnedict / KANJIDIC2（CC BY-SA 4.0）を利用しています。

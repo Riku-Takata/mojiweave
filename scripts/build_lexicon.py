@@ -1,4 +1,4 @@
-"""Build a local reading index from EDRDG JMdict and JMnedict (CC BY-SA 4.0)."""
+"""Build a local reading index from EDRDG dictionaries (CC BY-SA 4.0)."""
 import argparse
 from collections import Counter, defaultdict
 import gzip
@@ -46,7 +46,33 @@ def entries(source, names):
         root.clear()
 
 
-def build(words, names, output):
+def kanji_entries(source):
+    parser = ET.iterparse(source, events=("start", "end"))
+    _, root = next(parser)
+    for event, entry in parser:
+        if event != "end" or entry.tag != "character":
+            continue
+        char = entry.findtext("literal")
+        frequency = int(entry.findtext("misc/freq", "9999"))
+        # Keep common and name-use characters ahead of rare historical forms.
+        grade = int(entry.findtext("misc/grade", "0"))
+        if not grade and frequency == 9999:
+            entry.clear()
+            continue
+        for node in entry.findall("reading_meaning/rmgroup/reading"):
+            if node.get("r_type") not in ("ja_on", "ja_kun") or not node.text:
+                continue
+            # A dot marks okurigana. Keep the complete word for those readings.
+            reading, _, ending = node.text.partition(".")
+            char_with_ending = char + ending
+            reading += ending
+            reading = "".join(chr(ord(c) - 96) if "ァ" <= c <= "ヶ" else c for c in reading)
+            if all("ぁ" <= c <= "ゖ" or c == "ー" for c in reading):
+                yield reading, char_with_ending, frequency
+        root.clear()
+
+
+def build(words, names, output, kanji=None):
     rows = defaultdict(dict)
     frequency = Counter()
     initials = Counter()
@@ -63,6 +89,11 @@ def build(words, names, output):
                 for i in range(1, len(text)):
                     frequency["surname", text[:i]] += 1
                     frequency["given", text[i:]] += 1
+
+    if kanji is not None:
+        for reading, char, frequency_rank in kanji_entries(kanji):
+            rows[reading, "kanji"][char] = False
+            frequency["kanji", char] = -frequency_rank
 
     if not rows:
         raise ValueError("No dictionary entries")
@@ -88,16 +119,24 @@ def main():
         folder = args.source_dir or Path(temp)
         words = folder / "JMdict_e.gz"
         names = folder / "JMnedict.xml.gz"
+        kanji = folder / "kanjidic2.xml.gz"
         if not args.source_dir:
             for path in (words, names):
                 with urllib.request.urlopen(SOURCE + path.name, timeout=30) as response:
                     with path.open("wb") as file:
                         shutil.copyfileobj(response, file)
+            with urllib.request.urlopen("https://www.edrdg.org/kanjidic/kanjidic2.xml.gz", timeout=30) as response:
+                with kanji.open("wb") as file:
+                    shutil.copyfileobj(response, file)
         target = Path(temp) / "index"
         with gzip.open(words) as w, gzip.open(names) as n, target.open("w", encoding="utf-8", newline="\n") as out:
-            count = build(w, n, out)
+            if kanji.exists():
+                with gzip.open(kanji) as k:
+                    count = build(w, n, out, k)
+            else:
+                count = build(w, n, out)
         target.replace(args.output)
-        print(f"Built {count} reading groups from EDRDG JMdict and JMnedict (CC BY-SA 4.0)")
+        print(f"Built {count} reading groups from EDRDG dictionaries (CC BY-SA 4.0)")
 
 
 if __name__ == "__main__":
