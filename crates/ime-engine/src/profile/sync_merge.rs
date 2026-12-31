@@ -56,6 +56,7 @@ impl UserProfiler {
                 let raw = item.raw.trim().to_ascii_lowercase();
                 let text = item.text.trim().to_string();
                 let candidate = LearnedEntry {
+                    reading: Default::default(),
                     raw: raw.clone(),
                     text: text.clone(),
                     count: item.count,
@@ -68,6 +69,7 @@ impl UserProfiler {
                 }
                 let key = make_key(&raw, &text);
                 let entry = map.entry(key).or_insert_with(|| LearnedEntry {
+                    reading: Default::default(),
                     raw,
                     text,
                     count: 0,

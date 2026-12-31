@@ -795,8 +795,38 @@ fn confirmed_name_is_restored_inside_a_sentence_and_across_clauses() {
 }
 
 #[test]
+fn names_use_readings_and_dictionary_evidence_without_suffix_rules() {
+    let (_dir, mut core, _server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data(concat!(
+        "こうじ\tgiven\t浩司\t浩二\n",
+        "さいとう\tsurname\t斉藤\t斎藤\n",
+        "しおり\tgiven\t栞\t詩織\n",
+        "たなか\tsurname\t田中\n",
+        "みなと\tperson\t湊\t港\n",
+    ).into()));
+    core.profiler.record_commit(1, "saitoukouji", "斉藤浩司");
+    core.profiler.record_commit(1, "tanakashion", "田中詩音");
+    core.profiler.record_commit(1, "tanakashiori", "田中栞");
+    core.profiler.record_commit(1, "minato", "湊");
+    for (raw, text, expected) in [
+        ("saitoukouzisensei", "斎藤浩二先生", "斉藤浩司先生"),
+        ("tanakasiorisensei", "田中詩織先生", "田中栞先生"),
+        ("minatotosaitoukouji", "港と斎藤浩二", "湊と斉藤浩司"),
+        ("tanakashiori", "詩織", "詩織"),
+        ("tanakashioritotanakashiori", "田中詩織と田中詩織", "田中栞と田中栞"),
+        ("tanakashion", "田中詩音", "田中詩音"),
+        ("tanakasiorisensei", "田中詩音先生", "田中詩音先生"),
+    ] {
+        assert_eq!(core.restore_names(raw, text), expected, "{raw}");
+    }
+}
+
+#[test]
 fn repeated_vowel_in_polite_ending_is_corrected_before_conversion() {
-    let (_dir, core, server) = offline_core();
+    let (_dir, mut core, server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data(
+        "です\taux\tです\nね\tparticle\tね\nよ\tparticle\tよ\n".into(),
+    ));
     let raw = "narundeesuyone";
     send_str(&core, 1, raw);
     assert_eq!(core.render_live_display(1, raw, 1, &ContextSnapshot::default()), "なるんですよね");
@@ -805,10 +835,9 @@ fn repeated_vowel_in_polite_ending_is_corrected_before_conversion() {
     let request = reply.join().unwrap();
     assert!(request.contains("narundesuyone"));
     assert!(request.contains("なるんですよね"));
-    assert_eq!(crate::romaji::correct_endings("でえすけ"), "でえすけ");
-    assert_eq!(crate::romaji::correct_endings("そうでえすね。行きまあす。"), "そうですね。行きます。");
-    assert_eq!(crate::romaji::correct_raw_endings("deesuke.deesuyone"), "deesuke.desuyone");
-    assert_eq!(crate::romaji::correct_raw_endings("deesuke"), "deesuke");
+    core.profiler.record_commit(1, raw, "なるんでえすよね");
+    assert_eq!(core.input_correction(raw, "なるんでえすよね").kana, "なるんでえすよね");
+
 }
 
 #[test]
