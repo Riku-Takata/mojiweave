@@ -115,13 +115,55 @@ try {
             $releaseExe = Join-Path $releaseDir "ime-engine.exe"
             New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
 
-            $wasRunning = @(Get-Process -Name "ime-engine" -ErrorAction SilentlyContinue).Count -gt 0
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "stop-engine.ps1") | Out-Null
-            Start-Sleep -Milliseconds 300
+            $allEngineProcs = @(Get-CimInstance Win32_Process -Filter "Name='ime-engine.exe'" -ErrorAction SilentlyContinue)
+            $normalRunning = $false
+            $hubProcs = @()
+            foreach ($p in $allEngineProcs) {
+                $cmd = [string]$p.CommandLine
+                if ($cmd -match '(?i)(?:^|\s)--sync-server(?:\s|$)') {
+                    $hubProcs += $p
+                } else {
+                    $normalRunning = $true
+                }
+            }
+
+            if ($normalRunning) {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "stop-engine.ps1") | Out-Null
+            }
+            $hubRestartCmds = @()
+            foreach ($hp in $hubProcs) {
+                if ($hp.CommandLine) {
+                    $hubRestartCmds += [string]$hp.CommandLine
+                }
+                Stop-Process -Id $hp.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+            if ($normalRunning -or $hubProcs.Count -gt 0) {
+                Start-Sleep -Milliseconds 300
+            }
+
             Copy-Item -Path $stagedExe -Destination $releaseExe -Force
-            if ($wasRunning) {
+
+            $restartedParts = @()
+            if ($normalRunning) {
                 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "start-engine.ps1") | Out-Null
-                Write-SyncLog "RESTARTED: ime-engine.exe updated and restarted."
+                $restartedParts += "ime-engine"
+            }
+            foreach ($hubCmd in $hubRestartCmds) {
+                $startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
+                $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+                    CommandLine = $hubCmd
+                    CurrentDirectory = $root
+                    ProcessStartupInformation = $startup
+                }
+                if ($res.ReturnValue -eq 0) {
+                    $restartedParts += "sync-hub(PID=$($res.ProcessId))"
+                } else {
+                    Write-SyncLog "WARN: failed to restart sync-hub (ReturnValue=$($res.ReturnValue))"
+                }
+            }
+
+            if ($restartedParts.Count -gt 0) {
+                Write-SyncLog "RESTARTED: ime-engine.exe updated and restarted ($($restartedParts -join ', '))."
             } else {
                 Write-SyncLog "BUILT: ime-engine.exe updated (engine was not running)."
             }
