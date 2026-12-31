@@ -187,6 +187,7 @@ type ConversionCacheKey = (String, String, String);
 type ConversionCacheVal = (Vec<String>, Vec<String>);
 
 const INTERACTIVE_WAIT: Duration = Duration::from_millis(300);
+const SEGMENTED_WAIT: Duration = Duration::from_millis(800);
 const FALLBACK_WAIT: Duration = Duration::from_secs(2);
 
 // Slow endpoints can outlive the key event. Bound outstanding requests per engine.
@@ -322,7 +323,7 @@ impl EngineCore {
         }
     }
 
-    /// Debounced 180ms speculative prefetch: when the user pauses typing while `gemma4:12b`
+    /// Prefetch at safe boundaries or after a 180ms pause while `gemma4:12b`
     /// is warm in VRAM, pre-computes the conversion in background so `Space` hits in ~0ms!
     fn schedule_speculative_prefetch(&self, session_id: u64, raw: &str, context: &ContextSnapshot) {
         if raw.len() < 3 || !self.llm.is_warm() {
@@ -359,8 +360,11 @@ impl EngineCore {
         let raw_owned = raw.to_string();
         let mut ctx_owned = context.clone();
 
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(180));
+        let at_boundary = Self::is_safe_live_boundary(&hira);
+        let prefetch = move || {
+            if !at_boundary {
+                std::thread::sleep(Duration::from_millis(180));
+            }
             let still_latest = gens_arc
                 .lock()
                 .ok()
@@ -399,7 +403,12 @@ impl EngineCore {
                     }
                 }
             }
-        });
+        };
+        if at_boundary {
+            self.start_interactive(prefetch);
+        } else {
+            std::thread::spawn(prefetch);
+        }
     }
 
     fn clear_live_cache(&self, session_id: u64) {
@@ -515,7 +524,7 @@ impl EngineCore {
                     }
                     // Only stitch a prefix with a new tail if the prefix ended at a safe
                     // clause/particle boundary so mid-word predictions never duplicate syllables.
-                    let prefix_kana = romaji_to_hiragana(&entry.raw_prefix);
+                    let prefix_kana = smart_live_preview(&entry.raw_prefix);
                     if raw.starts_with(&entry.raw_prefix)
                         && Self::is_safe_live_boundary(&prefix_kana)
                     {
@@ -1496,11 +1505,25 @@ impl EngineCore {
             return self.name_clauses(&hira);
         }
         let exact_learned = self.profiler.lookup_exact(raw, &private);
-        if exact_learned.is_empty() {
-            if let Some(preview) = self.profiler.live_preview(raw, &private) {
-                return self.learned_clauses(context, raw, preview, live_session);
+        let learned = exact_learned
+            .is_empty()
+            .then(|| self.profiler.live_preview(raw, &private))
+            .flatten();
+        let preserves_learned = |segments: &[String]| {
+            let Some(preview) = &learned else { return true };
+            let joined = segments.concat();
+            let mut rest = joined.as_str();
+            for word in preview
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .filter(|s| !s.is_empty())
+            {
+                let Some((_, tail)) = rest.split_once(word) else {
+                    return false;
+                };
+                rest = tail;
             }
-        }
+            true
+        };
         let profile_snippet = self.profiler.format_for_prompt(&private, raw);
         let cache_key = Self::cache_key(context, raw);
 
@@ -1508,14 +1531,18 @@ impl EngineCore {
         let cached = self.conversion_cache.lock().ok().and_then(|cache| {
             cache
                 .get(&cache_key)
+                .filter(|(segs, _)| preserves_learned(segs))
                 .or_else(|| {
                     let mut prefetch_key = cache_key.clone();
                     prefetch_key.1.clear();
-                    cache.get(&prefetch_key)
+                    cache
+                        .get(&prefetch_key)
+                        .filter(|(segs, _)| preserves_learned(segs))
                 })
                 .cloned()
         });
 
+        let mut learned_fallback = None;
         let (segments, extra_candidates, zenz_res) = if let Some((segs, extra)) = cached {
             crate::diagnostics::conversion("cache_hit");
             println!("[CACHE HIT 0ms] raw=\"{raw}\" -> {:?}", segs);
@@ -1528,6 +1555,7 @@ impl EngineCore {
             let cache = self.conversion_cache.clone();
             let ctx = context.clone();
             let model_body = body.to_owned();
+            let long_reading = reading.chars().count() >= 4;
             let reading = reading.to_owned();
             let model_suffix = suffix.to_owned();
             let key = cache_key.clone();
@@ -1550,7 +1578,11 @@ impl EngineCore {
                     }
                 }
             });
-            let zenz = if !kata.chars().any(|c| c.is_ascii_alphabetic()) {
+            if let Some(preview) = &learned {
+                learned_fallback =
+                    Some(self.learned_clauses(context, raw, preview.clone(), live_session));
+            }
+            let zenz = if learned.is_none() && !kata.chars().any(|c| c.is_ascii_alphabetic()) {
                 let llm = self.llm.clone();
                 let ctx = context.clone();
                 let input = split_punctuation(&kata).0.to_owned();
@@ -1563,7 +1595,9 @@ impl EngineCore {
                     .ok()
                     .flatten()
             });
-            let deadline = if zenz_res.is_none()
+            let deadline = if learned.is_some() || (zenz_res.is_some() && long_reading) {
+                started + SEGMENTED_WAIT
+            } else if zenz_res.is_none()
                 && exact_learned.is_empty()
                 && canonical_acronym(body).is_none()
                 && self.lexicon.lookup(&hira, "person").is_empty()
@@ -1603,6 +1637,11 @@ impl EngineCore {
             )
         };
 
+        if let Some(fallback) = learned_fallback {
+            if !preserves_learned(&segments) {
+                return fallback;
+            }
+        }
         // If the raw input is a canonical tech/research acronym (e.g. "ime" -> "IME", "vram" -> "VRAM"),
         // put it at the very top immediately so it is never mangled.
         if let Some(canon) = canonical_acronym(body) {
@@ -1680,7 +1719,7 @@ impl EngineCore {
                 }
             }
         }
-        let preserve_preview = preview != hira && hira.chars().any(|c| c.is_ascii_alphabetic());
+        let preserve_preview = hira.chars().any(|c| c.is_ascii_alphabetic());
         if clause.candidates.is_empty() {
             crate::diagnostics::conversion("kana_fallback");
             if !preserve_preview {
@@ -1863,7 +1902,9 @@ mod tests {
             assert!(candidates.iter().any(|c| c.text == raw));
             let hira = romaji_to_hiragana(raw);
             let kata = hiragana_to_katakana(&hira);
-            assert!(candidates.iter().all(|c| c.text != hira && c.text != kata));
+            assert!(candidates
+                .iter()
+                .all(|c| c.text == expected || (c.text != hira && c.text != kata)));
         }
     }
 
@@ -1935,22 +1976,34 @@ mod tests {
             core.profiler.record_commit(1, "gmail", "Gmail");
         }
         let worker = std::thread::spawn(move || {
+            let mut models = 0;
             for text in [
                 "調査して",
                 "にできるなら",
                 "に返信が来ているので確認してください",
                 "に返信が来ているので確認してください",
             ] {
-                let req = server
-                    .recv_timeout(Duration::from_secs(2))
-                    .unwrap()
+                let req = loop {
+                    let req = server
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap()
+                        .unwrap();
+                    if req.url() != "/api/chat" {
+                        break req;
+                    }
+                    models += 1;
+                    req.respond(tiny_http::Response::from_string(
+                        r#"{"message":{"content":"誤変換|です"}}"#,
+                    ))
                     .unwrap();
+                };
                 assert_eq!(req.url(), "/zenz");
                 req.respond(tiny_http::Response::from_string(
                     serde_json::json!({"choices":[{"text":text}]}).to_string(),
                 ))
                 .unwrap();
             }
+            assert_eq!(models, 2);
         });
         let context = ContextSnapshot::default();
         for (raw, expected) in [
@@ -1975,6 +2028,82 @@ mod tests {
             "Gmailに返信が来ているので確認してください。"
         );
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn learned_english_reuses_segmented_prefetch() {
+        let (_dir, core, server) = mock_core(true);
+        for _ in 0..2 {
+            core.profiler.record_commit(1, "gmail", "Gmail");
+        }
+        let raw = "gmailnihennshingakiteirunodekakuninnshitekudasai.";
+        let context = ContextSnapshot::default();
+        core.conversion_cache.lock().unwrap().insert(
+            EngineCore::cache_key(&context, raw),
+            (
+                vec![
+                    "Gmailに".into(),
+                    "返信が来ているので".into(),
+                    "確認してください。".into(),
+                ],
+                vec![],
+            ),
+        );
+        let clauses = core.build_initial_clauses(&context, raw, false, None);
+        assert_eq!(clauses.len(), 3);
+        assert_eq!(clauses[0].current_text(), "Gmailに");
+        assert!(server.try_recv().unwrap().is_none());
+    }
+
+    #[test]
+    fn fast_zenz_does_not_preempt_segmented_sentence() {
+        let (_dir, core, server) = mock_core(true);
+        let worker = std::thread::spawn(move || {
+            let mut model = None;
+            for _ in 0..2 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap();
+                if req.url() == "/zenz" {
+                    req.respond(tiny_http::Response::from_string(
+                        r#"{"choices":[{"text":"今日は晴れ"}]}"#,
+                    ))
+                    .unwrap();
+                } else {
+                    model = Some(req);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            model
+                .unwrap()
+                .respond(tiny_http::Response::from_string(
+                    r#"{"message":{"content":"今日は|晴れ"}}"#,
+                ))
+                .unwrap();
+        });
+        let clauses =
+            core.build_initial_clauses(&ContextSnapshot::default(), "kyouhahare", false, None);
+        worker.join().unwrap();
+        assert_eq!(clauses.len(), 2);
+    }
+
+    #[test]
+    fn uppercase_live_prefix_keeps_tail() {
+        let (_dir, mut core, _) = offline_core();
+        core.live_convert_enabled = true;
+        core.live_cache.lock().unwrap().insert(
+            1,
+            LiveCacheEntry {
+                raw_prefix: "PCdeha".into(),
+                converted_prefix: "PCでは".into(),
+                generation: 1,
+            },
+        );
+        assert_eq!(
+            core.render_live_display(1, "PCdehakorewo", 1, &ContextSnapshot::default()),
+            "PCではこれを"
+        );
     }
 
     #[test]

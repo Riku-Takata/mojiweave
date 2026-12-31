@@ -1,6 +1,13 @@
 /// Fast, allocation-light Romaji -> Hiragana and Hiragana -> Katakana converter.
 /// Used both as a hint to the LLM and as a 0ms fallback candidate.
 pub fn romaji_to_hiragana(input: &str) -> String {
+    if input
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair.iter().all(u8::is_ascii_uppercase))
+    {
+        return convert_live_romaji(input, false);
+    }
     let lower = input.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut out = String::with_capacity(input.len() * 2);
@@ -63,6 +70,10 @@ pub fn romaji_to_hiragana(input: &str) -> String {
 ///   surrounding Japanese hiragana conversion!
 /// - Keeps a trailing single 'n' unconverted so typing "na"/"ni"/"nu"/"ne"/"no" feels natural.
 pub fn romaji_to_hiragana_live(input: &str) -> String {
+    convert_live_romaji(input, true)
+}
+
+fn convert_live_romaji(input: &str, live: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len() * 2);
     let mut i = 0;
@@ -71,6 +82,15 @@ pub fn romaji_to_hiragana_live(input: &str) -> String {
         // Handle uppercase-initial English words embedded before Japanese:
         // e.g. "Macdemotaiou" -> "Mac" + "でもたいおう", "Rustde" -> "Rust" + "で", "IMEwo" -> "IME" + "を"
         if bytes[i].is_ascii_uppercase() {
+            let end = i + bytes[i..]
+                .iter()
+                .take_while(|b| b.is_ascii_uppercase())
+                .count();
+            if end > i + 1 {
+                out.push_str(&input[i..end]);
+                i = end;
+                continue;
+            }
             // Look ahead up to 10 lowercase chars to see if there's a non-romaji English consonant
             // (like 'c' in "Mac", 's'/'t' in "Rust", 'w'/'s' in "Windows").
             if let Some(end) = english_particle_boundary(&input[i..]) {
@@ -132,6 +152,10 @@ pub fn romaji_to_hiragana_live(input: &str) -> String {
 
         // Convert 'n' -> 'ん' only when followed by a non-vowel/non-y/non-n lowercase char
         // or an uppercase letter (e.g. "nihonIME" -> "にほんIME"), NOT at end of string while typing.
+        if bytes[i] == b'n' && i + 1 == bytes.len() && !live {
+            out.push('ん');
+            break;
+        }
         if bytes[i] == b'n' && i + 1 < bytes.len() {
             let next = bytes[i + 1];
             if !matches!(next, b'a' | b'i' | b'u' | b'e' | b'o' | b'y' | b'n') {
@@ -446,6 +470,12 @@ mod tests {
 
     #[test]
     fn converts_basic_romaji() {
+        assert_eq!(
+            romaji_to_hiragana("sonomoderuwougokasunoniPCnoriso-suwo"),
+            "そのもでるをうごかすのにPCのりそーすを"
+        );
+        assert_eq!(romaji_to_hiragana("APItoIMEno"), "APIとIMEの");
+        assert_eq!(romaji_to_hiragana("PCdekon"), "PCでこん");
         assert_eq!(romaji_to_hiragana("konnnichiha"), "こんにちは");
         assert_eq!(romaji_to_hiragana("nihongo"), "にほんご");
         assert_eq!(romaji_to_hiragana("gakkou"), "がっこう");
