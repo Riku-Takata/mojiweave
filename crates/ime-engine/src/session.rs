@@ -180,6 +180,7 @@ type ConversionCacheKey = (String, String, String);
 type ConversionCacheVal = (Vec<String>, Vec<String>);
 
 const INTERACTIVE_WAIT: Duration = Duration::from_millis(300);
+const FALLBACK_WAIT: Duration = Duration::from_secs(2);
 
 // Slow endpoints can outlive the key event. Bound outstanding requests per engine.
 struct InteractiveSlot(Arc<AtomicUsize>);
@@ -452,7 +453,10 @@ impl EngineCore {
         context: &ContextSnapshot,
     ) -> String {
         let preview = smart_live_preview(raw);
-        if let Some(learned) = self.profiler.live_preview(raw, &self.snippets.private_values()) {
+        if let Some(learned) = self
+            .profiler
+            .live_preview(raw, &self.snippets.private_values())
+        {
             return learned;
         }
         // Never apply Japanese live kanji conversion to English/code input
@@ -524,8 +528,11 @@ impl EngineCore {
         {
             return;
         }
-        let kata = hiragana_to_katakana(split_punctuation(&hira).0);
-        if kata.is_empty() || kata.chars().any(|c| c.is_ascii_alphabetic()) {
+        let tail_start = hira
+            .rfind(|c: char| c.is_ascii_alphabetic())
+            .map_or(0, |index| index + 1);
+        let kata = hiragana_to_katakana(split_punctuation(&hira[tail_start..]).0);
+        if kata.is_empty() {
             return;
         }
 
@@ -548,10 +555,11 @@ impl EngineCore {
         };
         std::thread::spawn(move || {
             if let Some((converted, _elapsed)) = llm.convert_zenz("live_zenz", &ctx, &kata) {
-                let converted = restore_punctuation(&converted, split_punctuation(&hira).1);
+                let (prefix, tail) = hira.split_at(tail_start);
+                let converted = restore_punctuation(&converted, split_punctuation(tail).1);
                 // Truncation guard: reject suspiciously short outputs (< 30% of kana length)
                 // so a truncated live conversion can never hide the tail of a long sentence.
-                if !Self::is_complete_live_result(&hira, &converted) {
+                if !Self::is_complete_live_result(tail, &converted) {
                     return;
                 }
                 if let Ok(mut map) = cache.lock() {
@@ -570,7 +578,7 @@ impl EngineCore {
                             session_id,
                             LiveCacheEntry {
                                 raw_prefix: raw_owned,
-                                converted_prefix: converted,
+                                converted_prefix: format!("{prefix}{converted}"),
                                 generation,
                             },
                         );
@@ -1370,18 +1378,23 @@ impl EngineCore {
             println!("[CACHE HIT 0ms] raw=\"{raw}\" -> {:?}", segs);
             (segs, extra, None)
         } else {
-            let deadline = Instant::now() + INTERACTIVE_WAIT;
+            let started = Instant::now();
+            let deadline = started + INTERACTIVE_WAIT;
             let llm = self.llm.clone();
             let cache = self.conversion_cache.clone();
             let ctx = context.clone();
-            let body = body.to_owned();
+            let model_body = body.to_owned();
             let reading = reading.to_owned();
             let model_suffix = suffix.to_owned();
             let key = cache_key.clone();
             let model = self.start_interactive(move || {
-                if let Ok((mut res, _)) =
-                    llm.convert_segmented("segmented", &ctx, &body, &reading, &profile_snippet)
-                {
+                if let Ok((mut res, _)) = llm.convert_segmented(
+                    "segmented",
+                    &ctx,
+                    &model_body,
+                    &reading,
+                    &profile_snippet,
+                ) {
                     if !res.clauses.is_empty() {
                         Self::restore_model_suffix(
                             &mut res.clauses,
@@ -1411,6 +1424,16 @@ impl EngineCore {
                 None
             };
             if let Some(rx) = model {
+                let deadline = if zenz_res.is_none()
+                    && exact_learned.is_empty()
+                    && canonical_acronym(body).is_none()
+                    && self.lexicon.lookup(&hira, "person").is_empty()
+                    && self.lexicon.lookup(&hira, "word").is_empty()
+                {
+                    started + FALLBACK_WAIT
+                } else {
+                    deadline
+                };
                 let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
             }
             let (segments, extra_candidates) = self
@@ -1663,6 +1686,64 @@ mod tests {
                 &format!("前後！{suffix}")
             ));
         }
+    }
+
+    #[test]
+    fn mixed_ascii_waits_for_slow_segmented_conversion() {
+        let (_dir, core, server) = mock_core(true);
+        let worker = std::thread::spawn(move || {
+            let req = server
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap();
+            assert_eq!(req.url(), "/api/chat");
+            std::thread::sleep(Duration::from_millis(450));
+            req.respond(tiny_http::Response::from_string(
+                r#"{"message":{"content":"Gmailに|返信が|来ているので|確認してください。"}}"#,
+            ))
+            .unwrap();
+        });
+        let clauses = core.build_initial_clauses(
+            &ContextSnapshot::default(),
+            "gmailnihennshingakiteirunodekakuninnshitekudasai.",
+            false,
+        );
+        worker.join().unwrap();
+        assert_eq!(
+            clauses
+                .iter()
+                .map(ClauseState::current_text)
+                .collect::<Vec<_>>(),
+            ["Gmailに", "返信が", "来ているので", "確認してください。"]
+        );
+    }
+
+    #[test]
+    fn mixed_ascii_live_converts_only_japanese_tail() {
+        let (_dir, core, server) = mock_core(true);
+        let raw = "gmailnihennshinga";
+        let context = ContextSnapshot::default();
+        core.maybe_spawn_live_convert(1, raw, 1, &context);
+        let mut req = server
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.url(), "/zenz");
+        let body: serde_json::Value = serde_json::from_reader(req.as_reader()).unwrap();
+        assert_eq!(body["prompt"], "\u{EE00}ニヘンシンガ\u{EE01}");
+        req.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"text":"に返信が"}]}"#,
+        ))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while core.live_cache.lock().unwrap().get(&1).is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            core.render_live_display(1, raw, 1, &context),
+            "gまいlに返信が"
+        );
     }
 
     #[test]
