@@ -16,6 +16,14 @@ if [[ ! -s data/lexicon.tsv && ! -s "$RUNTIME_DIR/data/lexicon.tsv" && "${MOJIWE
     python3 scripts/build_lexicon.py || echo "Dictionary unavailable. Continuing without it." >&2
 fi
 
+if [[ ! -s data/preview.tsv && ! -s "$RUNTIME_DIR/data/preview.tsv" && "${MOJIWEAVE_DOWNLOAD_LEXICON:-1}" == 1 ]]; then
+    lexicon=data/lexicon.tsv
+    [[ -s "$lexicon" ]] || lexicon="$RUNTIME_DIR/data/lexicon.tsv"
+    if [[ -s "$lexicon" ]]; then
+        python3 scripts/build_preview.py --lexicon "$lexicon" || echo "Short preview index unavailable." >&2
+    fi
+fi
+
 echo "[2/4] Building Swift InputMethodKit app bundle -> $APP_DIR"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
@@ -41,6 +49,10 @@ cp "$ROOT_DIR/data/emoticon.tsv" "$ROOT_DIR/data/emoji_data.tsv" "$RUNTIME_DIR/d
 
 if [[ -s data/lexicon.tsv ]]; then
     install -m 644 data/lexicon.tsv "$RUNTIME_DIR/data/lexicon.tsv"
+fi
+
+if [[ -s data/preview.tsv ]]; then
+    install -m 644 data/preview.tsv "$RUNTIME_DIR/data/preview.tsv"
 fi
 
 cat > "$LAUNCH_AGENT" <<EOF

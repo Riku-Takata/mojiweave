@@ -3,9 +3,21 @@ import io
 import unittest
 
 from build_lexicon import build
+from build_preview import build as build_preview
 
 
 class LexiconTest(unittest.TestCase):
+    def test_preview_uses_cost_margin_and_attested_compounds(self):
+        lexicon = io.StringIO(
+            "けんさく\tword\t検索\nこうほ\tword\t候補\t公報\n"
+            "はし\tword\t端\t橋\nです\taux\tです\nです\tword\t出州\n")
+        costs = [f"{key}\t0\t0\t{score}\t{word}\n" for key, score, word in [
+            ("けんさく", 3500, "検索"), ("けんさく", 3600, "検索"),
+            ("こうほ", 3000, "公報"), ("こうほ", 4500, "候補"),
+            ("はし", 3010, "端"), ("はし", 3000, "橋"), ("です", 1000, "出州")]]
+        self.assertEqual(build_preview(lexicon, costs, ["検索候補、検索候補。候補検索"]),
+                         {"けんさく": "検索", "こうほ": "公報", "けんさくこうほ": "検索候補"})
+
     def test_grammar_index_from_parts_of_speech(self):
         words = io.StringIO("""<JMdict>
         <entry><r_ele><reb>ます</reb></r_ele><sense><pos>auxiliary verb</pos></sense></entry>

@@ -1852,3 +1852,65 @@ fn acronym_boundary_resolves_a_pending_n_without_freezing_the_reading() {
     assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "日本XYZ");
     assert!(server.try_recv().unwrap().is_none());
 }
+
+#[test]
+fn short_preview_uses_local_words_compounds_and_reversible_boundaries() {
+    let (_dir, mut core, server) = offline_core();
+    core.live_convert_enabled = true;
+    let mut lexicon = Lexicon::from_data("こんにちは\tword\t今日は\n".into());
+    lexicon.load_preview(concat!(
+        "でんしゃ\t電車\nきょう\t今日\nじかん\t時間\nこんにち\t今日\n",
+        "じどう\t自動\nじどうほかん\t自動補完\nもじ\t文字\nもじれつ\t文字列\n",
+        "にゅうりょく\t入力\nえがお\t笑顔\n"
+    ));
+    core.lexicon = Arc::new(lexicon);
+    for (raw, expected) in [
+        ("moji", "文字"),
+        ("mojiw", "文字w"),
+        ("mojiretsu", "文字列"),
+        ("jidouhokan", "自動補完"),
+        ("jidouhokann", "自動補完"),
+        ("mojiwonyuu", "文字をにゅう"),
+        ("mojiwonyuuryokusuru", "文字を入力する"),
+        ("denshanojikanndesu", "電車の時間です"),
+        ("konnnichiha", "こんにちは"),
+        ("egao", "えがお"),
+        ("moji_path", "moji_path"),
+        ("ha", "は"),
+    ] {
+        assert_eq!(
+            core.render_live_display(1, raw, 0, &ContextSnapshot::default()),
+            expected,
+            "{raw}"
+        );
+    }
+    send_str(&core, 1, "moji");
+    assert_eq!(display(send_vk(&core, 1, VK_BACK)), "も");
+    send_str(&core, 1, "ji");
+    assert!(
+        matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "文字")
+    );
+    assert!(server.try_recv().unwrap().is_none());
+    core.live_convert_enabled = false;
+    assert_eq!(
+        core.render_live_display(1, "moji", 0, &ContextSnapshot::default()),
+        "もじ"
+    );
+}
+
+#[test]
+fn short_preview_respects_a_confirmed_homophone_and_keeps_space_options() {
+    let (_dir, mut core, server) = offline_core();
+    let mut lexicon = Lexicon::from_data("かんじ\tword\t漢字\t感じ\n".into());
+    lexicon.load_preview("かんじ\t感じ\n");
+    core.lexicon = Arc::new(lexicon);
+    core.live_convert_enabled = true;
+    let context = ContextSnapshot::default();
+    assert_eq!(core.render_live_display(1, "kanji", 0, &context), "感じ");
+    cache_piece(&core, "kanji", "漢字");
+    let clauses = core.build_initial_clauses(&context, "kanji", false, None);
+    assert!(clauses[0].candidates.iter().any(|c| c.text == "感じ"));
+    core.profiler.record_commit(1, "kanji", "漢字");
+    assert_eq!(core.render_live_display(1, "kanji", 0, &context), "漢字");
+    assert!(server.try_recv().unwrap().is_none());
+}

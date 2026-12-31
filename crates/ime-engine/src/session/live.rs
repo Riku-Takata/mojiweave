@@ -32,15 +32,29 @@ impl EngineCore {
         )
     }
 
-    fn learned_name_preview(&self, raw: &str, reading: &str) -> Option<String> {
-        if !raw.bytes().all(|b| b.is_ascii_lowercase())
-            || !self.snippets.lookup(raw, reading).is_empty()
-        {
+    fn preferred_preview(
+        &self,
+        raw: &str,
+        reading: &str,
+        private: &crate::snippets::PrivateValues,
+    ) -> Option<String> {
+        if !raw.bytes().all(|b| b.is_ascii_lowercase()) || private.contains_in(raw) {
             return None;
         }
-        let private = self.snippets.private_values();
-        let top = self.profiler.lookup_exact(raw, &private).into_iter().next()?;
-        self.lexicon.matches_name(reading, &top).then_some(top)
+        let local = if self.live_convert_enabled {
+            self.lexicon.short_preview(reading)
+        } else {
+            None
+        };
+        if let Some(top) = self.profiler.lookup_exact(raw, private).into_iter().next() {
+            if self.lexicon.matches_name(reading, &top)
+                || (local.is_some() && (top == reading
+                    || self.lexicon.lookup(reading, "word").contains(&top.as_str())))
+            {
+                return Some(top);
+            }
+        }
+        local
     }
 
     /// Prefetch at safe boundaries or after a 180ms pause while `gemma4:12b`
@@ -51,7 +65,7 @@ impl EngineCore {
         }
         let hira = romaji_to_hiragana(raw);
         if !self.snippets.lookup(raw, &hira).is_empty()
-            || self.learned_name_preview(raw, &hira).is_some()
+            || self.preferred_preview(raw, &hira, &self.snippets.private_values()).is_some()
         {
             return;
         }
@@ -198,16 +212,18 @@ impl EngineCore {
     ) -> String {
         let mut preview = smart_live_preview(raw);
         let literal = romaji_to_hiragana(raw);
-        let correction = self.input_correction(raw, &literal);
-        if correction.kana != literal && self.snippets.lookup(raw, &literal).is_empty()
-            && !self.snippets.private_values().contains_in(raw)
-        {
+        // Reuse one privacy snapshot for the entire keystroke.
+        let private = self.snippets.private_values();
+        if private.contains_in(raw) || !self.snippets.lookup(raw, &literal).is_empty() {
+            return preview;
+        }
+        let correction = Self::correct_with_history(
+            &self.lexicon, &self.profiler, &private, raw, &literal,
+        );
+        if correction.kana != literal {
             preview = correction.apply(&preview);
         }
-        if let Some(learned) = self
-            .profiler
-            .live_preview(raw, &self.snippets.private_values())
-        {
+        if let Some(learned) = self.profiler.live_preview(raw, &private) {
             if self.live_convert_enabled {
                 if let Ok(cache) = self.live_cache.lock() {
                     if let Some(entry) = cache.get(&session_id) {
@@ -228,8 +244,8 @@ impl EngineCore {
         if preview == raw {
             return preview;
         }
-        if let Some(name) = self.learned_name_preview(raw, &literal) {
-            return name;
+        if let Some(word) = self.preferred_preview(raw, &literal, &private) {
+            return word;
         }
         if self.live_convert_enabled {
             let key = Self::cache_key(context, raw);
@@ -239,10 +255,7 @@ impl EngineCore {
                 .ok()
                 .and_then(|mut cache| cache.get(&key).map(|(segments, _)| segments.concat()));
             if let Some(text) = prefetched {
-                if Self::is_complete_live_result(&literal, &text)
-                    && self.snippets.lookup(raw, &literal).is_empty()
-                    && !self.snippets.private_values().contains_in(raw)
-                {
+                if Self::is_complete_live_result(&literal, &text) {
                     return self.restore_names(raw, &correction.apply(&text));
                 }
             }
@@ -265,6 +278,11 @@ impl EngineCore {
                         }
                     }
                 }
+            }
+        }
+        if self.live_convert_enabled && raw.bytes().all(|b| b.is_ascii_lowercase()) {
+            if let Some(partial) = self.lexicon.partial_preview(&preview) {
+                return self.restore_names(raw, &partial);
             }
         }
         self.restore_names(raw, &preview)
