@@ -210,7 +210,7 @@ pub fn canonical_acronym(raw: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn starts_with_particle(suffix: &str) -> bool {
-    ["wo", "no", "ni", "de", "ha", "ga", "to", "mo"]
+    ["wo", "no", "ni", "de", "ha", "ga", "to", "mo", "kara", "made"]
         .iter()
         .any(|particle| suffix.starts_with(particle))
 }
@@ -249,16 +249,18 @@ pub fn smart_live_preview(raw: &str) -> String {
     {
         return raw.to_string();
     }
-    // Purely uppercase-initial short word (e.g. "Rust", "Mac", "Kagami", "GitHub", "Note")
+    let live_kana = romaji_to_hiragana_live(raw);
+    // Preserve short names unless the live conversion found an English stem and particle.
     if raw.len() <= 10
         && raw.chars().all(|c| c.is_ascii_alphabetic())
         && raw.starts_with(|c: char| c.is_ascii_uppercase())
-        && english_particle_boundary(raw).is_none()
     {
+        let stem = live_kana.trim_end_matches(|c: char| !c.is_ascii());
+        if stem.len() >= 2 && stem.is_ascii() && starts_with_particle(&raw[stem.len()..]) {
+            return live_kana;
+        }
         return raw.to_string();
     }
-
-    let live_kana = romaji_to_hiragana_live(raw);
 
     // Only revert a SHORT single lowercase word to raw ASCII if it clearly looks like English
     // (e.g. "docker", "commit", "python") rather than a Japanese sentence with a stray typo.
@@ -272,7 +274,8 @@ pub fn smart_live_preview(raw: &str) -> String {
             .chars()
             .filter(|c| !c.is_ascii())
             .count();
-        if leftover_ascii >= 1 && kana_count <= 3 {
+        // An initial "cr" cannot start a romaji syllable, even in longer words.
+        if leftover_ascii >= 1 && (kana_count <= 3 || raw.starts_with("cr")) {
             return raw.to_string();
         }
     }
@@ -505,10 +508,15 @@ mod tests {
         assert_eq!(smart_live_preview("konni"), "こんい");
         assert_eq!(smart_live_preview("konnni"), "こんに");
         assert_eq!(smart_live_preview("docker"), "docker");
+        assert_eq!(smart_live_preview("creative"), "creative");
         assert_eq!(smart_live_preview("Rust"), "Rust");
         for (raw, expected) in [
             ("Issuewo", "Issueを"),
             ("Classno", "Classの"),
+            ("Slackde", "Slackで"),
+            ("Discordde", "Discordで"),
+            ("PCno", "PCの"),
+            ("Gmailni", "Gmailに"),
             ("Passwo", "Passを"),
             ("Applewodasu", "Appleをだす"),
         ] {
