@@ -2620,6 +2620,60 @@ mod tests {
     }
 
     #[test]
+    fn ci_regression_matrix_covers_punctuation_homophones_and_english_fallbacks() {
+        let (_dir, mut core, _server) = offline_core();
+        core.lexicon = Arc::new(Lexicon::from_data(
+            "しこう\tword\t思考\t施行\t試行\nはし\tword\t橋\t箸\t端\n".into(),
+        ));
+        let context = ContextSnapshot::default();
+
+        // 1. Standalone punctuation is always handled locally without network dependency.
+        for (raw, expected_top, expected_alt) in [
+            ("!", "！", "!"),
+            ("!!", "！！", "!!"),
+            ("?", "？", "?"),
+            ("!?", "！？", "!?"),
+        ] {
+            let clauses = core.build_initial_clauses(&context, raw, false, None);
+            assert_eq!(clauses.len(), 1, "{raw}");
+            assert_eq!(clauses[0].current_text(), expected_top, "{raw}");
+            assert!(
+                clauses[0].candidates.iter().any(|c| c.text == expected_alt),
+                "missing {expected_alt} for {raw}"
+            );
+        }
+
+        // 2. Empty/failed model output on English+particle never falls back to mangled half-kana.
+        for (raw, expected, forbidden) in [
+            ("Classno", "Classの", "cぁっsの"),
+            ("Slackde", "Slackで", "sぁckで"),
+            ("Discordde", "Discordで", "ぢscおrっで"),
+            ("Gmailni", "Gmailに", "gまいlに"),
+            ("creative", "creative", "cれあちゔぇ"),
+        ] {
+            core.conversion_cache
+                .lock()
+                .unwrap()
+                .insert(EngineCore::cache_key(&context, raw), (vec![], vec![]));
+            let clauses = core.build_initial_clauses(&context, raw, false, None);
+            assert_eq!(clauses[0].current_text(), expected, "{raw}");
+            assert!(
+                clauses[0].candidates.iter().all(|c| c.text != forbidden),
+                "mangled candidate {forbidden} leaked for {raw}"
+            );
+        }
+
+        // 3. First-line pipe-separated homophones normalize into a single clause with deduplicated alts.
+        let mut res = crate::llm::ConversionResult {
+            clauses: vec!["思考".into(), "施行".into(), "試行".into(), "思考".into()],
+            extra_candidates: vec![],
+        };
+        EngineCore::normalize_model_result(&core.lexicon, "しこう", "", &mut res);
+        assert_eq!(res.clauses, vec!["思考"]);
+        assert_eq!(res.extra_candidates, vec!["施行", "試行", "思考"]);
+    }
+
+    #[test]
     fn shift_backspace_and_delete_request_remove_learned_candidates_from_popup() {
         let (_dir, core, server) = offline_core();
         core.profiler.record_commit(1, "yamada", "誤学習フレーズ");

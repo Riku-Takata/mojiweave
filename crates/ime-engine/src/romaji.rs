@@ -553,4 +553,46 @@ mod tests {
         pop_one_display_unit(&mut eng);
         assert_eq!(smart_live_preview(&eng), "docke");
     }
+
+    #[test]
+    fn ci_regression_english_and_mixed_particle_matrix() {
+        for (raw, expected) in [
+            ("Classno", "Classの"),
+            ("Slackde", "Slackで"),
+            ("Discordde", "Discordで"),
+            ("Gmailni", "Gmailに"),
+            ("Issuewo", "Issueを"),
+            ("Issuekara", "Issueから"),
+            ("Issuemade", "Issueまで"),
+            ("GitHubha", "GitHubは"),
+            ("Rustga", "Rustが"),
+            ("Dockerto", "Dockerと"),
+            ("Rustmo", "Rustも"),
+            ("PCno", "PCの"),
+            ("APIwo", "APIを"),
+            ("creative", "creative"),
+            ("docker", "docker"),
+            ("commit", "commit"),
+            ("python", "python"),
+            ("!", "！"),
+            ("!!", "！！"),
+            ("?", "？"),
+            ("!?", "！？"),
+            ("arigatou!", "ありがとう！"),
+            ("sugoi!!", "すごい！！"),
+        ] {
+            assert_eq!(smart_live_preview(raw), expected, "smart_live_preview({raw})");
+            // Deleting all display units via Backspace must always terminate cleanly without panicking.
+            let mut buf = raw.to_string();
+            for _ in 0..=raw.len() {
+                if buf.is_empty() {
+                    break;
+                }
+                let prev_len = buf.len();
+                pop_one_display_unit(&mut buf);
+                assert!(buf.len() < prev_len, "pop_one_display_unit stalled on {raw}");
+            }
+            assert!(buf.is_empty(), "pop_one_display_unit did not drain {raw}");
+        }
+    }
 }
