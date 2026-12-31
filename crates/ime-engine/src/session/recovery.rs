@@ -1,26 +1,21 @@
-//! Only the macOS input controller holds this snapshot. It is never persisted,
+//! Only the active input client holds this snapshot. It is never persisted,
 //! used as a prompt, or replayed as historical keystrokes.
-use super::{EngineCore, EngineRequest, EngineResponse, SessionState};
+use super::{EngineCore, EngineResponse, SessionState};
+use protocol::recovery::Resume;
 use protocol::ContextSnapshot;
-use serde::Deserialize;
-
-#[derive(Deserialize)]
-struct Resume {
-    session_id: u64,
-    snapshot: String,
-    #[serde(default)]
-    pending: String,
-}
 
 impl EngineCore {
-    pub(crate) fn recoverable_response(&self, req: EngineRequest) -> serde_json::Result<String> {
-        let id = match &req {
-            EngineRequest::KeyDown { session_id, .. }
-            | EngineRequest::UndoLastCommit { session_id }
-            | EngineRequest::DeleteLearnedCandidate { session_id, .. } => *session_id,
-            _ => return self.handle(req).to_json_line(),
-        };
-        let response = self.handle(req);
+    #[cfg(any(not(windows), test))]
+    pub(crate) fn recoverable_response(&self, req: protocol::EngineRequest) -> serde_json::Result<String> {
+        let id = req.session_id();
+        self.response_with_snapshot(id, self.handle(req))
+    }
+
+    pub(crate) fn response_with_snapshot(
+        &self,
+        id: u64,
+        response: EngineResponse,
+    ) -> serde_json::Result<String> {
         if !matches!(
             response,
             EngineResponse::UpdateComposition { .. }
@@ -32,7 +27,7 @@ impl EngineCore {
         let mut value = serde_json::to_value(response)?;
         if let Some(st) = self.sessions.lock().unwrap().get(&id) {
             if !st.raw_buffer.is_empty() {
-                // Keep the payload opaque to Swift; encode it only on active responses.
+                // Keep the payload opaque to the client; encode it only on active responses.
                 let snapshot = serde_json::to_string(&(id, st))?;
                 if let Some(body) = value.as_object_mut().and_then(|m| m.values_mut().next()) {
                     body["recovery"] = snapshot.into();
@@ -44,12 +39,8 @@ impl EngineCore {
         Ok(line)
     }
 
-    // Only attempt this optional macOS extension on a resume message.
     pub(crate) fn resume_request(&self, line: &str) -> Option<&'static str> {
-        let payload = line.strip_prefix("{\"Resume\":")?.strip_suffix('}')?;
-        let restored = serde_json::from_str::<Resume>(payload)
-            .ok()
-            .is_some_and(|r| self.resume(r));
+        let restored = self.resume(Resume::from_line(line)?);
         Some(if restored {
             "{\"restored\":true}\n"
         } else {
@@ -58,15 +49,28 @@ impl EngineCore {
     }
 
     fn resume(&self, request: Resume) -> bool {
-        let Ok((id, mut st)) = serde_json::from_str::<(u64, SessionState)>(&request.snapshot)
-        else {
-            return false;
+        let id = request.session_id;
+        let mut st = if request.snapshot.is_empty() {
+            // The user started typing before the replacement engine was ready.
+            if request.pending.is_empty() {
+                return false;
+            }
+            SessionState::default()
+        } else {
+            let Ok((owner, state)) = serde_json::from_str::<(u64, SessionState)>(&request.snapshot)
+            else {
+                return false;
+            };
+            if owner != id
+                || state.raw_buffer.is_empty()
+                || !state.raw_buffer.is_ascii()
+                || state.last_displayed.is_empty()
+            {
+                return false;
+            }
+            state
         };
-        if id != request.session_id
-            || st.raw_buffer.is_empty()
-            || !st.raw_buffer.is_ascii()
-            || st.last_displayed.is_empty()
-            || st.converting != !st.clauses.is_empty()
+        if st.converting == st.clauses.is_empty()
             || st.active_clause >= st.clauses.len().max(1)
             || st
                 .clauses

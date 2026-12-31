@@ -25,7 +25,10 @@ pub(crate) fn serve_stream<R: std::io::Read, W: Write>(
                 if trimmed.is_empty() {
                     continue;
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(windows)]
+                if trimmed.contains("\"snapshot\"") && !guard.acquire() {
+                    break;
+                }
                 if let Some(reply) = core.resume_request(trimmed) {
                     if writer
                         .write_all(reply.as_bytes())
@@ -38,12 +41,10 @@ pub(crate) fn serve_stream<R: std::io::Read, W: Write>(
                 }
                 match serde_json::from_str::<EngineRequest>(trimmed) {
                     Ok(req) => {
-                        #[cfg(target_os = "macos")]
+                        #[cfg(not(windows))]
                         let line = core.recoverable_response(req);
                         #[cfg(windows)]
-                        let line = guard.handle(&core, req).to_json_line();
-                        #[cfg(not(any(target_os = "macos", windows)))]
-                        let line = core.handle(req).to_json_line();
+                        let line = guard.handle(&core, req);
                         if let Ok(json_line) = line {
                             if writer.write_all(json_line.as_bytes()).is_err() {
                                 break;
@@ -69,19 +70,8 @@ struct WindowsComposition(Option<std::fs::File>);
 
 #[cfg(windows)]
 impl WindowsComposition {
-    fn handle(&mut self, core: &EngineCore, request: EngineRequest) -> protocol::EngineResponse {
-        use protocol::EngineResponse;
-        let ending = matches!(
-            request,
-            EngineRequest::FocusChanged { focused: false, .. } | EngineRequest::Reset { .. }
-        );
-        let was_active = self.0.is_some();
-        if !was_active
-            && matches!(
-                request,
-                EngineRequest::KeyDown { .. } | EngineRequest::UndoLastCommit { .. }
-            )
-        {
+    fn acquire(&mut self) -> bool {
+        if self.0.is_none() {
             let dir = crate::paths::app_root_dir().join("logs");
             let _ = std::fs::create_dir_all(&dir);
             match std::fs::OpenOptions::new()
@@ -91,9 +81,27 @@ impl WindowsComposition {
             {
                 Ok(file) => self.0 = Some(file),
                 // The installer owns the exclusive handle during replacement.
-                Err(e) if e.raw_os_error() == Some(32) => return EngineResponse::PassThrough,
+                Err(e) if e.raw_os_error() == Some(32) => return false,
                 Err(_) => {}
             }
+        }
+        true
+    }
+
+    fn handle(&mut self, core: &EngineCore, request: EngineRequest) -> serde_json::Result<String> {
+        use protocol::EngineResponse;
+        let id = request.session_id();
+        let ending = matches!(
+            request,
+            EngineRequest::FocusChanged { focused: false, .. } | EngineRequest::Reset { .. }
+        );
+        let was_active = self.0.is_some();
+        if matches!(
+            request,
+            EngineRequest::KeyDown { .. } | EngineRequest::UndoLastCommit { .. }
+        ) && !self.acquire()
+        {
+            return EngineResponse::PassThrough.to_json_line();
         }
         let response = core.handle(request);
         if ending
@@ -105,7 +113,7 @@ impl WindowsComposition {
         {
             self.0 = None;
         }
-        response
+        core.response_with_snapshot(id, response)
     }
 }
 
@@ -208,7 +216,6 @@ pub fn run_ipc_server(core: Arc<EngineCore>) -> Result<(), String> {
     let _ = std::fs::remove_file(UNIX_SOCKET_PATH);
     let listener = UnixListener::bind(UNIX_SOCKET_PATH).map_err(|e| e.to_string())?;
 
-    #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(UNIX_SOCKET_PATH, std::fs::Permissions::from_mode(0o600))

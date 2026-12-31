@@ -81,12 +81,11 @@ impl TextService_Impl {
             st.consumed_keys.clear();
             st.composing = false;
             st.has_undoable_commit = false;
-            st.fallback_buffer.clear();
             let session_id = st.session_id;
             let _ = st.pipe.send(&EngineRequest::Reset { session_id });
             st.client_id
         };
-        // Keep cancellation separate from any new composition started before the edit runs.
+        // Finish only the old range. A focus change must not erase its visible text.
         let old = self.composition.borrow_mut().take();
         if let Some(comp) = old {
             let context = unsafe { comp.GetRange()?.GetContext()? };
@@ -95,7 +94,7 @@ impl TextService_Impl {
                 context.clone(),
                 Rc::new(RefCell::new(Some(comp))),
                 unsafe { self.cast()? },
-                EditAction::Cancel,
+                EditAction::Finish,
             )
             .into();
             unsafe {

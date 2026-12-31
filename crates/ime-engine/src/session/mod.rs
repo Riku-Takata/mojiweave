@@ -2,7 +2,6 @@ mod composition;
 mod convert;
 mod live;
 mod persistence;
-#[cfg(target_os = "macos")]
 mod recovery;
 mod state;
 #[cfg(test)]

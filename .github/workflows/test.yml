@@ -64,8 +64,9 @@ jobs:
         run: |
           ./macos/build-app.sh "$RUNNER_TEMP/AiIme.app"
           bash macos/Tests/install-lock.sh
-      - name: Validate Windows updater syntax
+      - name: Test Windows input client updates
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           [void][scriptblock]::Create((Get-Content scripts/auto-sync.ps1 -Raw))
+          ./scripts/test_update_tip.ps1

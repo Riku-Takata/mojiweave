@@ -11,18 +11,13 @@ use windows::Win32::Storage::FileSystem::{
 
 use windows::Win32::System::Pipes::WaitNamedPipeW;
 
+#[derive(Default)]
 pub struct PipeClient {
+    recovery: protocol::recovery::CompositionClient,
+    #[cfg(test)]
+    test_name: Option<String>,
     reader: Option<BufReader<File>>,
     writer: Option<File>,
-}
-
-impl Default for PipeClient {
-    fn default() -> Self {
-        Self {
-            reader: None,
-            writer: None,
-        }
-    }
 }
 
 impl PipeClient {
@@ -34,7 +29,11 @@ impl PipeClient {
         if self.reader.is_some() && self.writer.is_some() {
             return true;
         }
-        let pipe_name = HSTRING::from(PIPE_NAME);
+        #[cfg(test)]
+        let name = self.test_name.as_deref().unwrap_or(PIPE_NAME);
+        #[cfg(not(test))]
+        let name = PIPE_NAME;
+        let pipe_name = HSTRING::from(name);
         let open = || unsafe {
             CreateFileW(
                 PCWSTR(pipe_name.as_ptr()),
@@ -73,11 +72,12 @@ impl PipeClient {
     }
 
     pub fn disconnect(&mut self) {
+        self.recovery.disconnected();
         self.reader = None;
         self.writer = None;
     }
 
-    fn send_once(&mut self, payload: &str) -> Option<EngineResponse> {
+    fn send_once(&mut self, payload: &str) -> Option<String> {
         if !self.ensure_connected() {
             return None;
         }
@@ -106,21 +106,97 @@ impl PipeClient {
             return None;
         }
 
-        serde_json::from_str::<EngineResponse>(line.trim()).ok()
+        Some(line)
     }
 
-    /// Sends a request to `ime-engine.exe` and waits for the NDJSON response.
-    /// Automatically retries once on a stale/broken pipe so the first keystroke is never dropped!
     pub fn send(&mut self, req: &EngineRequest) -> Option<EngineResponse> {
-        let payload = req.to_json_line().ok()?;
-        let had_existing = self.writer.is_some();
-        if let Some(resp) = self.send_once(&payload) {
-            return Some(resp);
+        let mut client = std::mem::take(&mut self.recovery);
+        let response = client.send(req, |line| self.send_once(line));
+        self.recovery = client;
+        response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::ContextSnapshot;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows::Win32::Foundation::ERROR_PIPE_CONNECTED;
+    use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    #[test]
+    fn stale_named_pipe_restores_before_sending_new_key() {
+        let name = format!(r"\\.\pipe\mojiweave-test-{}", std::process::id());
+        let mut client = PipeClient {
+            test_name: Some(name.clone()),
+            ..Default::default()
+        };
+        let (ready, receive) = mpsc::channel();
+        let (received, close) = mpsc::channel();
+        let wait = Duration::from_secs(10);
+        let server = std::thread::spawn(move || {
+            let name = HSTRING::from(name.as_str());
+            for n in 0..2 {
+                let handle = unsafe {
+                    CreateNamedPipeW(
+                        PCWSTR(name.as_ptr()),
+                        PIPE_ACCESS_DUPLEX,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        2,
+                        4096,
+                        4096,
+                        0,
+                        None,
+                    )
+                };
+                assert_ne!(handle, INVALID_HANDLE_VALUE);
+                let mut file = unsafe { File::from_raw_handle(handle.0 as *mut _) };
+                ready.send(()).unwrap();
+                if let Err(e) = unsafe { ConnectNamedPipe(handle, None) } {
+                    assert_eq!(e.code(), HRESULT::from_win32(ERROR_PIPE_CONNECTED.0));
+                }
+                let mut lines = BufReader::new(file.try_clone().unwrap()).lines();
+                if n == 1 {
+                    let line = lines.next().unwrap().unwrap();
+                    let restore = protocol::recovery::Resume::from_line(&line).unwrap();
+                    assert_eq!(restore.snapshot, "checkpoint");
+                    assert_eq!(restore.session_id, 91);
+                    file.write_all(b"{\"restored\":true}\n").unwrap();
+                }
+                let line = lines.next().unwrap().unwrap();
+                let req = serde_json::from_str::<EngineRequest>(&line).unwrap();
+                assert!(
+                    matches!(req, EngineRequest::KeyDown { ch: Some(c), .. } if c == ['k','a'][n])
+                );
+                let reply = serde_json::json!({"UpdateComposition": {
+                    "display_text": (["k", "か"][n]), "selected_index": 0,
+                    "candidates": [], "recovery": "checkpoint"
+                }});
+                writeln!(file, "{reply}").unwrap();
+                close.recv_timeout(wait).unwrap();
+            }
+        });
+        for (c, expected) in [('k', "k"), ('a', "か")] {
+            receive.recv_timeout(wait).unwrap();
+            let response = client.send(&EngineRequest::KeyDown {
+                session_id: 91,
+                vkey: c as u16,
+                ch: Some(c),
+                shift: false,
+                alt: false,
+                ctrl: false,
+                context: ContextSnapshot::default(),
+            });
+            assert!(
+                matches!(response, Some(EngineResponse::UpdateComposition { display_text, .. }) if display_text == expected)
+            );
+            received.send(()).unwrap();
         }
-        // If we failed on a previously open (stale) pipe handle, reconnect and retry once immediately.
-        if had_existing {
-            return self.send_once(&payload);
-        }
-        None
+        server.join().unwrap();
     }
 }

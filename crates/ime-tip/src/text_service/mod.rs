@@ -48,7 +48,6 @@ struct State {
     input_attr_atom: u32,
     target_attr_atom: u32,
     consumed_keys: HashSet<u16>,
-    fallback_buffer: String,
     pipe: PipeClient,
 }
 
@@ -66,7 +65,6 @@ impl Default for State {
             input_attr_atom: 0,
             target_attr_atom: 0,
             consumed_keys: HashSet::new(),
-            fallback_buffer: String::new(),
             pipe: PipeClient::new(),
         }
     }
@@ -234,11 +232,7 @@ impl TextService {
                     caret_rect,
                 },
             };
-            let response = st.pipe.send(&req);
-            if response.is_some() {
-                st.fallback_buffer.clear();
-            }
-            response
+            st.pipe.send(&req)
         };
 
         match response {
@@ -316,7 +310,7 @@ impl TextService {
                 self.request_edit(context, sink, EditAction::Cancel)?;
                 Ok(TRUE)
             }
-            None => self.handle_fallback_key(context, sink, vkey, ch),
+            None => Ok(FALSE),
         }
     }
 
@@ -362,95 +356,6 @@ impl TextService {
         Ok(())
     }
 
-    fn handle_fallback_key(
-        &self,
-        context: &ITfContext,
-        sink: ITfCompositionSink,
-        vkey: u16,
-        ch: Option<char>,
-    ) -> Result<BOOL> {
-        let input_atom = self.state.borrow().input_attr_atom;
-        if vkey == VK_RETURN.0 {
-            let text = {
-                let mut st = self.state.borrow_mut();
-                st.composing = false;
-                std::mem::take(&mut st.fallback_buffer)
-            };
-            self.request_edit(context, sink, EditAction::Commit(text))?;
-            return Ok(TRUE);
-        }
-        if vkey == VK_ESCAPE.0 {
-            {
-                let mut st = self.state.borrow_mut();
-                st.composing = false;
-                st.fallback_buffer.clear();
-            }
-            self.request_edit(context, sink, EditAction::Cancel)?;
-            return Ok(TRUE);
-        }
-        if vkey == VK_BACK.0 {
-            let next_text = {
-                let mut st = self.state.borrow_mut();
-                st.fallback_buffer.pop();
-                st.composing = !st.fallback_buffer.is_empty();
-                st.fallback_buffer.clone()
-            };
-            if next_text.is_empty() {
-                self.request_edit(context, sink, EditAction::Cancel)?;
-            } else {
-                self.request_edit(
-                    context,
-                    sink,
-                    EditAction::UpdateComposition {
-                        text: next_text,
-                        active_clause_utf16: None,
-                        input_atom,
-                        target_atom: 0,
-                    },
-                )?;
-            }
-            return Ok(TRUE);
-        }
-        if vkey == VK_SPACE.0 {
-            let next_text = {
-                let mut st = self.state.borrow_mut();
-                st.fallback_buffer.push(' ');
-                st.composing = true;
-                st.fallback_buffer.clone()
-            };
-            self.request_edit(
-                context,
-                sink,
-                EditAction::UpdateComposition {
-                    text: next_text,
-                    active_clause_utf16: None,
-                    input_atom,
-                    target_atom: 0,
-                },
-            )?;
-            return Ok(TRUE);
-        }
-        if let Some(c) = ch {
-            let next_text = {
-                let mut st = self.state.borrow_mut();
-                st.fallback_buffer.push(c);
-                st.composing = true;
-                st.fallback_buffer.clone()
-            };
-            self.request_edit(
-                context,
-                sink,
-                EditAction::UpdateComposition {
-                    text: next_text,
-                    active_clause_utf16: None,
-                    input_atom,
-                    target_atom: 0,
-                },
-            )?;
-            return Ok(TRUE);
-        }
-        Ok(FALSE)
-    }
 }
 
 impl Drop for TextService {
@@ -484,7 +389,6 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             st.has_undoable_commit = false;
             st.input_attr_atom = input_atom;
             st.target_attr_atom = target_atom;
-            st.fallback_buffer.clear();
         }
 
         let keystroke_mgr: ITfKeystrokeMgr = thread_mgr.cast()?;
@@ -651,7 +555,6 @@ impl ITfCompositionSink_Impl for TextService_Impl {
         let sid = st.session_id;
         let _ = st.pipe.send(&EngineRequest::Reset { session_id: sid });
         st.composing = false;
-        st.fallback_buffer.clear();
         self.composition.borrow_mut().take();
         Ok(())
     }

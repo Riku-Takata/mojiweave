@@ -29,6 +29,7 @@ pub enum EditAction {
         restore_display: String,
         input_atom: u32,
     },
+    Finish,
     Cancel,
 }
 
@@ -245,6 +246,12 @@ impl ITfEditSession_Impl for CompositionEditSession_Impl {
                 let comp = self.ensure_composition(ec)?;
                 self.set_text_and_move_caret(ec, &comp, restore_display)?;
                 self.apply_display_attributes(ec, &comp, None, *input_atom, 0);
+            }
+            EditAction::Finish => {
+                let comp = self.composition_slot.borrow_mut().take();
+                if let Some(comp) = comp {
+                    unsafe { comp.EndComposition(ec)? };
+                }
             }
             EditAction::Cancel => {
                 let comp = self.composition_slot.borrow_mut().take();
