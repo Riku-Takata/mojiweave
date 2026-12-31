@@ -399,29 +399,44 @@ impl UserProfiler {
     }
 
     pub fn live_preview(&self, raw: &str, private: &PrivateValues) -> Option<String> {
-        if !raw.bytes().all(|b| b.is_ascii_alphabetic()) || private.contains_in(raw) {
+        let body = raw.trim_end_matches(['.', ',', '!', '?']);
+        if !body.bytes().all(|b| b.is_ascii_alphabetic()) || private.contains_in(raw) {
             return None;
         }
-        let input = raw.to_ascii_lowercase();
+        let input = body.to_ascii_lowercase();
         let map = self.entries.lock().ok()?;
-        let entry = map
-            .values()
-            .filter(|e| {
-                e.count >= 2
-                    && e.is_active()
-                    && e.text.eq_ignore_ascii_case(&e.raw)
-                    && e.is_shareable(private)
-                    && input.strip_prefix(&e.raw).is_some_and(|suffix| {
-                        suffix.is_empty() || crate::romaji::starts_with_particle(suffix)
-                    })
-            })
-            .max_by_key(|e| (e.raw.len(), e.count, e.updated_epoch_secs))?;
-        let suffix = &raw[entry.raw.len()..];
-        Some(format!(
-            "{}{}",
-            entry.text,
-            crate::romaji::romaji_to_hiragana_live(suffix)
-        ))
+        let mut preview = String::new();
+        let mut start = 0;
+        for offset in 0..input.len() {
+            if offset < start || (offset > 0 && !b"aeioun".contains(&input.as_bytes()[offset - 1]))
+            {
+                continue;
+            }
+            let entry = map
+                .values()
+                .filter(|e| {
+                    e.count >= 2
+                        && e.is_active()
+                        && (offset == 0 || e.raw.len() >= 4)
+                        && !e.raw.is_empty()
+                        && e.text.eq_ignore_ascii_case(&e.raw)
+                        && input[offset..].strip_prefix(&e.raw).is_some_and(|suffix| {
+                            suffix.is_empty() || crate::romaji::starts_with_particle(suffix)
+                        })
+                        && e.is_shareable(private)
+                })
+                .max_by_key(|e| (e.raw.len(), e.count, e.updated_epoch_secs));
+            if let Some(entry) = entry {
+                preview.push_str(&crate::romaji::romaji_to_hiragana_live(&raw[start..offset]));
+                preview.push_str(&entry.text);
+                start = offset + entry.raw.len();
+            }
+        }
+        if start == 0 {
+            return None;
+        }
+        preview.push_str(&crate::romaji::romaji_to_hiragana_live(&raw[start..]));
+        Some(preview)
     }
 
     /// Formats the top learned terms into a compact prompt snippet injected into `gemma4:12b`'s
