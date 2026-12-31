@@ -684,7 +684,7 @@ impl EngineCore {
         // 1. Check if this key triggers initial segmented conversion OR lazy per-clause alternative fetch
         enum PendingNetwork {
             None,
-            InitialConvert(String, bool),
+            InitialConvert(String, bool, u64),
             ClauseAlts {
                 active_idx: usize,
                 before: String,
@@ -703,7 +703,7 @@ impl EngineCore {
                 && !st.raw_buffer.is_empty()
                 && !st.converting
             {
-                PendingNetwork::InitialConvert(st.raw_buffer.clone(), vkey == VK_TAB)
+                PendingNetwork::InitialConvert(st.raw_buffer.clone(), vkey == VK_TAB, st.live_gen)
             } else if st.converting
                 && matches!(vkey, VK_SPACE | VK_TAB | VK_DOWN)
                 && !shift
@@ -728,8 +728,13 @@ impl EngineCore {
         };
 
         match pending {
-            PendingNetwork::InitialConvert(raw_to_convert, names_only) => {
-                let clauses = self.build_initial_clauses(&context, &raw_to_convert, names_only);
+            PendingNetwork::InitialConvert(raw_to_convert, names_only, generation) => {
+                let clauses = self.build_initial_clauses(
+                    &context,
+                    &raw_to_convert,
+                    names_only,
+                    Some((session_id, generation)),
+                );
                 if clauses.is_empty() {
                     return EngineResponse::PassThrough;
                 }
@@ -1302,6 +1307,7 @@ impl EngineCore {
         context: &ContextSnapshot,
         raw: &str,
         names_only: bool,
+        live_session: Option<(u64, u64)>,
     ) -> Vec<ClauseState> {
         let hira = romaji_to_hiragana(raw);
         let kata = hiragana_to_katakana(&hira);
@@ -1367,11 +1373,16 @@ impl EngineCore {
         let cache_key = Self::cache_key(context, raw);
 
         // 1. Check local LRU / Speculative Prefetch cache first (0ms hit!)
-        let cached = self
-            .conversion_cache
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&cache_key).cloned());
+        let cached = self.conversion_cache.lock().ok().and_then(|cache| {
+            cache
+                .get(&cache_key)
+                .or_else(|| {
+                    let mut prefetch_key = cache_key.clone();
+                    prefetch_key.1.clear();
+                    cache.get(&prefetch_key)
+                })
+                .cloned()
+        });
 
         let (segments, extra_candidates, zenz_res) = if let Some((segs, extra)) = cached {
             crate::diagnostics::conversion("cache_hit");
@@ -1410,30 +1421,30 @@ impl EngineCore {
                     }
                 }
             });
-            let zenz_res = if !kata.chars().any(|c| c.is_ascii_alphabetic()) {
+            let zenz = if !kata.chars().any(|c| c.is_ascii_alphabetic()) {
                 let llm = self.llm.clone();
                 let ctx = context.clone();
                 let input = split_punctuation(&kata).0.to_owned();
                 self.start_interactive(move || llm.convert_zenz("zenz", &ctx, &input))
-                    .and_then(|rx| {
-                        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                            .ok()
-                    })
-                    .flatten()
             } else {
                 None
             };
+            let mut zenz_res = zenz.as_ref().and_then(|rx| {
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .ok()
+                    .flatten()
+            });
+            let deadline = if zenz_res.is_none()
+                && exact_learned.is_empty()
+                && canonical_acronym(body).is_none()
+                && self.lexicon.lookup(&hira, "person").is_empty()
+                && self.lexicon.lookup(&hira, "word").is_empty()
+            {
+                started + FALLBACK_WAIT
+            } else {
+                deadline
+            };
             if let Some(rx) = model {
-                let deadline = if zenz_res.is_none()
-                    && exact_learned.is_empty()
-                    && canonical_acronym(body).is_none()
-                    && self.lexicon.lookup(&hira, "person").is_empty()
-                    && self.lexicon.lookup(&hira, "word").is_empty()
-                {
-                    started + FALLBACK_WAIT
-                } else {
-                    deadline
-                };
                 let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
             }
             let (segments, extra_candidates) = self
@@ -1443,6 +1454,13 @@ impl EngineCore {
                 .and_then(|cache| cache.get(&cache_key).cloned())
                 .unwrap_or_default();
 
+            if segments.is_empty() && zenz_res.is_none() {
+                zenz_res = zenz.and_then(|rx| {
+                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .ok()
+                        .flatten()
+                });
+            }
             if let Some((zenz_text, elapsed)) = &zenz_res {
                 println!(
                     "[ZENZ] kata=\"{kata}\" -> \"{zenz_text}\" ({} ms)",
@@ -1523,6 +1541,14 @@ impl EngineCore {
         }
         for text in self.lexicon.lookup(&hira, "word") {
             clause.push_unique(text.into(), CandidateKind::Kanji);
+        }
+        if clause.candidates.is_empty() && self.live_convert_enabled {
+            if let Some((session_id, generation)) = live_session {
+                let live = self.render_live_display(session_id, raw, generation, context);
+                if live != smart_live_preview(raw) && live != hira && live != kata && live != raw {
+                    clause.push_unique(live, CandidateKind::AiBest);
+                }
+            }
         }
         if clause.candidates.is_empty() {
             crate::diagnostics::conversion("kana_fallback");
@@ -1630,6 +1656,56 @@ mod tests {
     }
 
     #[test]
+    fn space_reuses_prefetch_with_preceding_text() {
+        let (_dir, core, server) = offline_core();
+        let raw = "kyouhaiitenkidesu";
+        send_str(&core, 1, raw);
+        let context = ContextSnapshot {
+            left_context: "昨日は雨でした。".into(),
+            ..ContextSnapshot::default()
+        };
+        let key = EngineCore::cache_key(&ContextSnapshot::default(), raw);
+        core.conversion_cache
+            .lock()
+            .unwrap()
+            .insert(key, (vec!["今日は".into(), "いい天気です".into()], vec![]));
+        let response = core.handle(EngineRequest::KeyDown {
+            session_id: 1,
+            vkey: VK_SPACE,
+            ch: None,
+            shift: false,
+            ctrl: false,
+            alt: false,
+            context,
+        });
+        assert_eq!(display(response), "今日はいい天気です");
+        assert!(server.try_recv().unwrap().is_none());
+    }
+
+    #[test]
+    fn space_keeps_live_conversion_when_both_services_time_out() {
+        let (_dir, core, server) = mock_core(true);
+        let raw = "kyouhaiitenkidesu";
+        let converted = "今日はいい天気です";
+        let mut state = SessionState::default();
+        state.raw_buffer = raw.into();
+        state.live_gen = 1;
+        core.sessions.lock().unwrap().insert(1, state);
+        core.live_cache.lock().unwrap().insert(
+            1,
+            LiveCacheEntry {
+                raw_prefix: raw.into(),
+                converted_prefix: converted.into(),
+                generation: 1,
+            },
+        );
+        let response = send_vk(&core, 1, VK_SPACE);
+        assert_eq!(display(response), converted);
+        assert!(server.try_recv().unwrap().is_some());
+        assert!(server.try_recv().unwrap().is_some());
+    }
+
+    #[test]
     fn punctuation_conversion_is_local_and_commits_before_next_symbol() {
         let (_dir, core, server) = offline_core();
         for (raw, wide, emoji) in [
@@ -1654,7 +1730,8 @@ mod tests {
                 if commit_text == wide && next_display_text == "！")
             );
             send_vk(&core, 1, VK_RETURN);
-            let clauses = core.build_initial_clauses(&ContextSnapshot::default(), wide, false);
+            let clauses =
+                core.build_initial_clauses(&ContextSnapshot::default(), wide, false, None);
             assert_eq!(clauses[0].candidates[1].text, raw);
             assert_eq!(clauses[0].candidates[2].text, emoji);
         }
@@ -1707,6 +1784,7 @@ mod tests {
             &ContextSnapshot::default(),
             "gmailnihennshingakiteirunodekakuninnshitekudasai.",
             false,
+            None,
         );
         worker.join().unwrap();
         assert_eq!(
