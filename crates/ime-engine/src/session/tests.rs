@@ -1884,6 +1884,23 @@ fn split_conversion_excludes_marked_text_from_the_prompt_context() {
 }
 
 #[test]
+fn mixed_live_composition_converts_japanese_on_both_sides() {
+    let (_dir, mut core, server) = offline_core();
+    core.live_convert_enabled = true;
+    let mut lexicon = Lexicon::from_data(String::new());
+    lexicon.load_preview("きょう\t今日\nもじ\t文字\nにゅうりょく\t入力\n");
+    core.lexicon = Arc::new(lexicon);
+    for (id, term) in [(1, "OS"), (2, "Windows"), (3, "lol"), (4, "www")] {
+        send_str(&core, id, &format!("kyouha{term}demojiwonyuuryokusuru"));
+        assert_eq!(
+            core.sessions.lock().unwrap()[&id].last_displayed,
+            format!("今日は{term}で文字を入力する")
+        );
+    }
+    assert!(server.try_recv().unwrap().is_none());
+}
+
+#[test]
 fn acronym_boundary_resolves_a_pending_n_without_freezing_the_reading() {
     let (_dir, core, server) = offline_core();
     cache_piece(&core, "nihon", "日本");

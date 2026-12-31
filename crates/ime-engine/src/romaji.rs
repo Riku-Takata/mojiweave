@@ -233,8 +233,10 @@ pub fn canonical_acronym(raw: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) const PARTICLES: &[&str] = &["wo", "no", "ni", "de", "ha", "ga", "to", "mo", "kara", "made"];
+
 pub(crate) fn starts_with_particle(suffix: &str) -> bool {
-    ["wo", "no", "ni", "de", "ha", "ga", "to", "mo", "kara", "made"]
+    PARTICLES
         .iter()
         .any(|particle| suffix.starts_with(particle))
 }

@@ -1,7 +1,7 @@
 use super::state::{ClauseState, SessionState, FALLBACK_WAIT};
 use super::EngineCore;
 use crate::romaji::{
-    canonical_acronym, romaji_to_hiragana, smart_live_preview, starts_with_particle,
+    canonical_acronym, romaji_to_hiragana, smart_live_preview, starts_with_particle, PARTICLES,
 };
 use protocol::{Candidate, CandidateKind, ContextSnapshot};
 use std::time::Instant;
@@ -18,12 +18,14 @@ pub(super) struct Prefix {
     converted: bool,
 }
 
-fn acronym(raw: &str) -> Option<String> {
-    if is_uppercase(raw) {
+fn inline_term(raw: &str) -> Option<String> {
+    if is_uppercase(raw) || INLINE_WORDS.contains(&raw) {
         return Some(raw.to_owned());
     }
     canonical_acronym(raw).map(str::to_owned)
 }
+
+const INLINE_WORDS: &[&str] = &["Windows", "lol", "www"];
 
 fn boundary(raw: &str) -> bool {
     raw.ends_with(['.', ',', '?', '!'])
@@ -32,6 +34,11 @@ fn boundary(raw: &str) -> bool {
 // Recognize lowercase abbreviations at explicit word boundaries. A reading
 // inside an ordinary word (e.g. the end of "hajime") must stay Japanese.
 fn leading_term(raw: &str) -> Option<(usize, String)> {
+    for &word in INLINE_WORDS {
+        if raw.strip_prefix(word).is_some_and(starts_with_particle) {
+            return Some((word.len(), word.to_owned()));
+        }
+    }
     let upper = raw.bytes().take_while(u8::is_ascii_uppercase).count();
     if upper >= 2 {
         return Some((upper, raw[..upper].to_owned()));
@@ -107,8 +114,16 @@ impl EngineCore {
         let mut start = st.tail_start();
         let raw = &st.raw_buffer[start..];
         let private = self.snippets.private_values();
+        let split = if ch_is_uppercase_run(raw) {
+            raw.trim_end_matches(|c: char| c.is_ascii_uppercase()).len()
+        } else {
+            INLINE_WORDS
+                .iter()
+                .find(|word| raw.ends_with(**word))
+                .map_or(0, |word| raw.len() - word.len())
+        };
         let local = private.contains_in(&st.raw_buffer)
-            || ((start > 0 || ch_is_uppercase_run(raw) || leading_term(raw).is_some())
+            || ((start > 0 || split > 0 || INLINE_WORDS.contains(&raw) || leading_term(raw).is_some())
                 && !self
                     .snippets
                     .lookup(&st.raw_buffer, &romaji_to_hiragana(&st.raw_buffer))
@@ -120,26 +135,23 @@ impl EngineCore {
             st.prefixes.clear();
             return smart_live_preview(&st.raw_buffer);
         }
-        // An uppercase run may start immediately after Japanese without punctuation.
-        if ch_is_uppercase_run(raw) {
-            let split = raw.trim_end_matches(|c: char| c.is_ascii_uppercase()).len();
-            if split > 0 {
-                let before = &raw[..split];
-                let mut display = self.render_live_display(id, before, st.live_gen, context);
-                let converted = display != smart_live_preview(before);
-                // The next uppercase character resolves a pending Japanese n.
-                // Preserve ASCII stems (e.g. English words ending in n).
-                if before.ends_with('n') && display.ends_with('n') && !display.is_ascii() {
-                    display.pop();
-                    display.push('ん');
-                }
-                st.prefixes.push(Prefix {
-                    end: start + split,
-                    converted,
-                    display,
-                });
-                start += split;
+        // Keep the Japanese reading before an inline term independently convertible.
+        if split > 0 {
+            let before = &raw[..split];
+            let mut display = self.render_live_display(id, before, st.live_gen, context);
+            let converted = display != smart_live_preview(before);
+            // The next uppercase character resolves a pending Japanese n.
+            // Preserve ASCII stems (e.g. English words ending in n).
+            if before.ends_with('n') && display.ends_with('n') && !display.is_ascii() {
+                display.pop();
+                display.push('ん');
             }
+            st.prefixes.push(Prefix {
+                end: start + split,
+                converted,
+                display,
+            });
+            start += split;
         }
         let raw = &st.raw_buffer[start..];
         if let Some((len, term)) = leading_term(raw) {
@@ -160,19 +172,41 @@ impl EngineCore {
             display.push_str(&prefix.display);
         }
         let tail = &st.raw_buffer[start..];
-        if let Some(term) = acronym(tail) {
+        if let Some(term) = inline_term(tail) {
             display.push_str(&term);
         } else if let Some((term, pending)) = pending_particle(tail) {
             display.push_str(term);
             display.push_str(pending);
         } else {
-            display.push_str(&self.render_live_display(id, tail, st.live_gen, context));
+            let mut preview = self.render_live_display(id, tail, st.live_gen, context);
+            // Prefer the full reading, including cached and learned conversions.
+            // Only retry the local dictionary after a particle following a term.
+            if start > 0 && self.live_convert_enabled && starts_with_particle(tail) {
+                let previous = st.prefixes.iter().rev().nth(1).map_or(0, |p| p.end);
+                if inline_term(&st.raw_buffer[previous..start]).is_some()
+                    && preview == smart_live_preview(tail)
+                    && !private.contains_in(tail)
+                    && self.snippets.lookup(tail, &romaji_to_hiragana(tail)).is_empty()
+                {
+                    if let Some(word) = self.preview_after_particle(tail) {
+                        preview = word;
+                    }
+                }
+            }
+            display.push_str(&preview);
             if prefetch {
                 self.maybe_spawn_live_convert(id, tail, st.live_gen, context);
                 self.schedule_speculative_prefetch(id, tail, context);
             }
         }
         display
+    }
+
+    fn preview_after_particle(&self, raw: &str) -> Option<String> {
+        let particle = PARTICLES.iter().find(|p| raw.starts_with(**p))?;
+        let rest = &raw[particle.len()..];
+        let word = self.lexicon.short_preview(&romaji_to_hiragana(rest))?;
+        Some(romaji_to_hiragana(particle) + &word)
     }
 
     pub(super) fn convert_composition(
@@ -185,7 +219,7 @@ impl EngineCore {
         displayed: &str,
     ) -> Vec<ClauseState> {
         if names_only
-            || (prefixes.is_empty() && !is_uppercase(raw))
+            || (prefixes.is_empty() && !is_uppercase(raw) && !INLINE_WORDS.contains(&raw))
             || self.snippets.private_values().contains_in(raw)
             || !self
                 .snippets
@@ -203,7 +237,7 @@ impl EngineCore {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| smart_live_preview(tail)),
-            converted: is_uppercase(tail),
+            converted: is_uppercase(tail) || INLINE_WORDS.contains(&tail),
         });
         let mut clauses = Vec::new();
         let mut start = 0;
