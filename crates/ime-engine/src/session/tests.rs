@@ -1897,6 +1897,13 @@ fn mixed_live_composition_converts_japanese_on_both_sides() {
             format!("今日は{term}で文字を入力する")
         );
     }
+    // A different particle exercises the dictionary fallback without the
+    // explicit separation of で before 文字.
+    send_str(&core, 5, "OSwomoji");
+    assert_eq!(core.sessions.lock().unwrap()[&5].last_displayed, "OSを文字");
+    cache_piece(&core, "womoji", "を文字列");
+    send_str(&core, 6, "OSwomoji");
+    assert_eq!(core.sessions.lock().unwrap()[&6].last_displayed, "OSを文字列");
     assert!(server.try_recv().unwrap().is_none());
 }
 
@@ -2179,3 +2186,5 @@ mod portable_recovery {
         ));
     }
 }
+
+mod quality;

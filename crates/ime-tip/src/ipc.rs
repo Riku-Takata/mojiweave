@@ -129,37 +129,104 @@ mod tests {
         ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
-    #[test]
-    fn stale_named_pipe_restores_before_sending_new_key() {
-        let name = format!(r"\\.\pipe\mojiweave-test-{}", std::process::id());
-        let mut client = PipeClient {
+    fn test_pipe(label: &str) -> (PipeClient, String) {
+        let name = format!(r"\\.\pipe\mojiweave-test-{}-{label}", std::process::id());
+        let client = PipeClient {
             test_name: Some(name.clone()),
             ..Default::default()
         };
+        (client, name)
+    }
+
+    fn accept(name: &str, ready: &mpsc::Sender<()>) -> File {
+        let name = HSTRING::from(name);
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(name.as_ptr()),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                2,
+                4096,
+                4096,
+                0,
+                None,
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE);
+        let file = unsafe { File::from_raw_handle(handle.0 as *mut _) };
+        ready.send(()).unwrap();
+        if let Err(e) = unsafe { ConnectNamedPipe(handle, None) } {
+            assert_eq!(e.code(), HRESULT::from_win32(ERROR_PIPE_CONNECTED.0));
+        }
+        file
+    }
+
+    #[test]
+    fn composition_updates_reach_windows_edit_action() {
+        use crate::edit_session::EditAction;
+        use crate::text_service::composition_update;
+        let (mut client, name) = test_pipe("preview");
+        let (ready, receive) = mpsc::channel();
+        let steps = include_str!("../../ime-engine/testdata/composition.tsv");
+        let server = std::thread::spawn(move || {
+            let mut file = accept(&name, &ready);
+            let mut lines = BufReader::new(file.try_clone().unwrap()).lines();
+            for step in steps.lines() {
+                let (key, text) = step.split_once('\t').unwrap();
+                let line = lines.next().unwrap().unwrap();
+                let request: EngineRequest = serde_json::from_str(&line).unwrap();
+                let EngineRequest::KeyDown { session_id, ch, .. } = request else {
+                    panic!("expected a key event");
+                };
+                assert_eq!(session_id, 1);
+                assert_eq!(ch, Some(key.parse::<char>().unwrap()));
+                let reply = EngineResponse::UpdateComposition {
+                    display_text: text.into(),
+                    candidates: vec![],
+                    selected_index: 0,
+                    clause_header: None,
+                    active_clause_utf16: None,
+                };
+                file.write_all(reply.to_json_line().unwrap().as_bytes()).unwrap();
+            }
+        });
+        receive.recv_timeout(Duration::from_secs(10)).unwrap();
+        for step in steps.lines() {
+            let (key, expected) = step.split_once('\t').unwrap();
+            let ch = key.parse::<char>().unwrap();
+            let response = client.send(&EngineRequest::KeyDown {
+                session_id: 1,
+                vkey: ch.to_ascii_uppercase() as u16,
+                ch: Some(ch),
+                shift: false,
+                alt: false,
+                ctrl: false,
+                context: ContextSnapshot::default(),
+            });
+            let Some(EngineResponse::UpdateComposition {
+                display_text,
+                active_clause_utf16,
+                ..
+            }) = response else {
+                panic!("missing composition for {key}");
+            };
+            let action = composition_update(display_text, active_clause_utf16, 1, 2);
+            assert!(matches!(action, EditAction::UpdateComposition {
+                text, active_clause_utf16: None, input_atom: 1, target_atom: 2
+            } if text == expected));
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stale_named_pipe_restores_before_sending_new_key() {
+        let (mut client, name) = test_pipe("restore");
         let (ready, receive) = mpsc::channel();
         let (received, close) = mpsc::channel();
         let wait = Duration::from_secs(10);
         let server = std::thread::spawn(move || {
-            let name = HSTRING::from(name.as_str());
             for n in 0..2 {
-                let handle = unsafe {
-                    CreateNamedPipeW(
-                        PCWSTR(name.as_ptr()),
-                        PIPE_ACCESS_DUPLEX,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                        2,
-                        4096,
-                        4096,
-                        0,
-                        None,
-                    )
-                };
-                assert_ne!(handle, INVALID_HANDLE_VALUE);
-                let mut file = unsafe { File::from_raw_handle(handle.0 as *mut _) };
-                ready.send(()).unwrap();
-                if let Err(e) = unsafe { ConnectNamedPipe(handle, None) } {
-                    assert_eq!(e.code(), HRESULT::from_win32(ERROR_PIPE_CONNECTED.0));
-                }
+                let mut file = accept(&name, &ready);
                 let mut lines = BufReader::new(file.try_clone().unwrap()).lines();
                 if n == 1 {
                     let line = lines.next().unwrap().unwrap();

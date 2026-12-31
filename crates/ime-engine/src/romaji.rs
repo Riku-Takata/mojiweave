@@ -79,6 +79,11 @@ fn convert_live_romaji(input: &str, live: bool) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
+        if let Some((len, term)) = inline_term(&input[i..], &input[..i]) {
+            out.push_str(term);
+            i += len;
+            continue;
+        }
         // Handle uppercase-initial English words embedded before Japanese:
         // e.g. "Macdemotaiou" -> "Mac" + "でもたいおう", "Rustde" -> "Rust" + "で", "IMEwo" -> "IME" + "を"
         if bytes[i].is_ascii_uppercase() {
@@ -241,6 +246,72 @@ pub(crate) fn starts_with_particle(suffix: &str) -> bool {
         .any(|particle| suffix.starts_with(particle))
 }
 
+// Preserve mixed-case names even when their internal letters form valid kana.
+// Lowercase terms need a boundary on both sides to avoid splitting Japanese words.
+pub(crate) fn inline_term<'a>(raw: &'a str, before: &str) -> Option<(usize, &'a str)> {
+    let boundary = before.is_empty()
+        || before.ends_with(['.', ',', '!', '?'])
+        || ["ha", "ga", "wo", "ni", "no", "de", "to", "mo"].iter().any(|p| before.ends_with(p));
+    let first = raw.as_bytes().first()?;
+    if first.is_ascii_uppercase() || raw.starts_with("macOS") || raw.starts_with("iOS") {
+        for term in [
+            "JavaScript", "TypeScript", "OpenAI", "Google", "Python", "Windows",
+            "WiFi", "USB-C", "macOS", "iOS",
+        ] {
+            if let Some(tail) = raw.strip_prefix(term) {
+                if tail.is_empty()
+                    || starts_with_particle(tail)
+                    || tail.starts_with(['.', ',', '!', '?'])
+                {
+                    return Some((term.len(), term));
+                }
+            }
+        }
+    }
+    if boundary && first.is_ascii_lowercase() {
+        for term in ["www", "lol", "w"] {
+            if let Some(tail) = raw.strip_prefix(term) {
+                if tail.is_empty() || starts_with_particle(tail) {
+                    return Some((term.len(), term));
+                }
+            }
+        }
+        for len in (2..=raw.len().min(6)).rev() {
+            let Some(word) = raw.get(..len) else { continue };
+            if starts_with_particle(&raw[len..]) {
+                if let Some(term) = canonical_acronym(word) {
+                    return Some((len, term));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn is_ascii_literal(raw: &str) -> bool {
+    if !raw.is_ascii() {
+        return false;
+    }
+    if raw.bytes().any(|b| b.is_ascii_digit())
+        && raw.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b',' | b'-' | b':' | b'/'))
+    {
+        return true;
+    }
+    if let Some((user, host)) = raw.split_once('@') {
+        return !user.is_empty() && !host.is_empty() && !host.contains('@');
+    }
+    if let Some((stem, extension)) = raw.rsplit_once('.') {
+        return !stem.is_empty()
+            && stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            && matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "rs" | "md" | "json" | "js" | "ts" | "py" | "txt" | "toml" | "yaml"
+                    | "csv" | "html" | "css" | "pdf" | "png" | "jpg" | "exe" | "dll"
+            );
+    }
+    matches!(raw, "configuration" | "documentation" | "autocomplete")
+}
+
 // A doubled consonant in a capitalized word can otherwise become a small ?.
 fn english_particle_boundary(input: &str) -> Option<usize> {
     let mut doubled = false;
@@ -268,6 +339,15 @@ pub fn smart_live_preview(raw: &str) -> String {
     if let Some(canon) = canonical_acronym(raw) {
         return canon.to_string();
     }
+    if is_ascii_literal(raw) {
+        return raw.to_owned();
+    }
+    if let Some((first, tail)) = raw.split_once(' ') {
+        let prefix = smart_live_preview(first);
+        if !prefix.is_ascii() && prefix.ends_with(|c: char| !c.is_ascii()) {
+            return format!("{prefix} {tail}");
+        }
+    }
     // Commands, paths, identifiers with spaces/slashes/underscores/colons stay raw ASCII
     if raw
         .chars()
@@ -276,6 +356,9 @@ pub fn smart_live_preview(raw: &str) -> String {
         return raw.to_string();
     }
     let live_kana = romaji_to_hiragana_live(raw);
+    if inline_term(raw, "").is_some() {
+        return live_kana;
+    }
     // Preserve short names unless the live conversion found an English stem and particle.
     if raw.len() <= 10
         && raw.chars().all(|c| c.is_ascii_alphabetic())
@@ -335,6 +418,28 @@ pub fn pop_one_display_unit(raw: &mut String) {
     // If we deleted a Japanese kana (e.g. 'は' from "kyouha" -> "kyouh" -> "きょうh"),
     // strip the orphaned trailing lowercase romaji consonant(s) that belonged to that kana.
     let target_prefix: String = before.chars().take(before.chars().count().saturating_sub(1)).collect();
+    // A following consonant resolves a pending n or a doubled consonant.
+    // Keep the resolved kana when deleting the syllable that triggered it.
+    if let Some(stem) = target_prefix.strip_suffix('ん') {
+        if let Some(index) = raw.rfind('n') {
+            if smart_live_preview(&raw[..index]) == stem {
+                raw.truncate(index + 1);
+                raw.push('n');
+                return;
+            }
+        }
+    }
+    if let Some(stem) = target_prefix.strip_suffix('っ') {
+        if let Some(index) = raw.as_bytes().windows(2).rposition(|pair| {
+            pair[0] == pair[1] && pair[0] != b'n' && is_consonant(pair[0])
+        }) {
+            if smart_live_preview(&raw[..index]) == stem {
+                raw.truncate(index);
+                raw.push_str("xtu");
+                return;
+            }
+        }
+    }
     while !raw.is_empty() {
         let cur = smart_live_preview(raw);
         if cur == target_prefix {

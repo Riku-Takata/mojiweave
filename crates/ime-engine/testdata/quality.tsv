@@ -1,0 +1,66 @@
+# group<TAB>input<TAB>expected (| separates acceptable outputs)
+preview	konnnichiha	こんにちは
+preview	moji	文字
+preview	mojiwonyuuryokusuru	文字を入力する
+preview	jidouhokan	自動補完
+preview	kanji	かんじ
+preview	hannei	はんえい
+preview	nihongo	にほんご
+preview	gakkou	がっこう
+preview	sushi	すし
+preview	konnnichiha!	こんにちは！
+preview	kyouhaOSdemojiwonyuuryokusuru	今日はOSで文字を入力する|今日はOSでもじをにゅうりょくする
+literal	3.14	3.14
+literal	1,000	1,000
+literal	2026-01-12	2026-01-12
+literal	10:30	10:30
+literal	2026/01/12	2026/01/12
+literal	127.0.0.1	127.0.0.1
+literal	main.rs	main.rs
+literal	README.md	README.md
+literal	config.json	config.json
+literal	node.js	node.js
+literal	foo_bar	foo_bar
+literal	git status	git status
+literal	docker compose	docker compose
+literal	test@example.com	test@example.com
+literal	https://example.com	https://example.com
+literal	configuration	configuration
+literal	documentation	documentation
+literal	autocomplete	autocomplete
+literal	profile	profile
+literal	browser	browser
+shift_space	kanji	かんじ x
+shift_space	git	git x
+backspace	kanji	かん|かn
+backspace	kannji	かん|かn
+backspace	sanpo	さん|さn
+backspace	honda	ほん|ほn
+backspace	kitte	きっ
+backspace	yatto	やっ
+backspace	sakka	さっ
+backspace	gakkou	がっこ
+backspace	kyouha	きょう|今日
+retype	kanji	かんま
+retype	kannji	かんま
+retype	sanpo	さんま
+retype	honda	ほんま
+retype	gakkou	がっこま
+model	kyouhaOSdemojiwonyuuryokusuru	今日はOSで文字を入力する
+model	kyouhaWindowsdemojiwonyuuryokusuru	今日はWindowsで文字を入力する
+model	kyouhaosdemojiwonyuuryokusuru	今日はOSで文字を入力する
+model	kyouhaWiFiwotsukau	今日はWiFiを使う
+model	kyouhaiOSwotsukau	今日はiOSを使う
+model	Pythondekeisansuru	Pythonで計算する
+model	kyouhamojiwonyuuryokusuru	今日は文字を入力する
+model	mojiwonyuuryokusuru	文字を入力する
+model	kyouhaiitenkidesu.	今日はいい天気です。|今日は良い天気です。
+model	kyouhaOSdemojiwonyuuryokusuru,ashitahaPCwotsukaimasu.	今日はOSで文字を入力する、明日はPCを使います。
+model	3.14	3.14
+model	1,000	1,000
+model	2026-01-12	2026-01-12
+model	README.md	README.md
+model	main.rs	main.rs
+model	test@example.com	test@example.com
+model	https://example.com	https://example.com
+model	git status	git status

@@ -575,42 +575,20 @@ impl EngineCore {
                     );
                     return EngineResponse::Commit { text: committed };
                 }
-                VK_ESCAPE => {
+                VK_ESCAPE | VK_BACK => {
                     // Record cancellation so if the user manually re-types & commits parts,
                     // we automatically learn the intended conversion with zero manual effort.
                     self.profiler.record_cancel(session_id, &st.raw_buffer);
                     st.converting = false;
                     st.clauses.clear();
                     st.active_clause = 0;
-                    let display = if st.prefixes.is_empty() {
-                        smart_live_preview(&st.raw_buffer)
-                    } else {
-                        self.render_composition(st, session_id, &context, false)
-                    };
-                    st.last_displayed = display.clone();
+                    // During conversion last_displayed still holds the original preedit.
+                    if st.last_displayed.is_empty() {
+                        st.last_displayed = smart_live_preview(&st.raw_buffer);
+                    }
                     self.ui.hide();
                     return EngineResponse::UpdateComposition {
-                        display_text: display,
-                        candidates: vec![],
-                        selected_index: 0,
-                        clause_header: None,
-                        active_clause_utf16: None,
-                    };
-                }
-                VK_BACK => {
-                    self.profiler.record_cancel(session_id, &st.raw_buffer);
-                    st.converting = false;
-                    st.clauses.clear();
-                    st.active_clause = 0;
-                    let display = if st.prefixes.is_empty() {
-                        smart_live_preview(&st.raw_buffer)
-                    } else {
-                        self.render_composition(st, session_id, &context, false)
-                    };
-                    st.last_displayed = display.clone();
-                    self.ui.hide();
-                    return EngineResponse::UpdateComposition {
-                        display_text: display,
+                        display_text: st.last_displayed.clone(),
                         candidates: vec![],
                         selected_index: 0,
                         clause_header: None,
@@ -662,9 +640,9 @@ impl EngineCore {
             } else {
                 st.prefixes.clear();
                 st.raw_buffer.push(' ');
-                st.last_displayed = st.raw_buffer.clone();
+                st.last_displayed = smart_live_preview(&st.raw_buffer);
                 return EngineResponse::UpdateComposition {
-                    display_text: st.raw_buffer.clone(),
+                    display_text: st.last_displayed.clone(),
                     candidates: vec![],
                     selected_index: 0,
                     clause_header: None,

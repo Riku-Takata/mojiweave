@@ -1,0 +1,242 @@
+//! Synthetic, isolated keystroke probes. scripts/evaluate_quality.py scores the observations.
+use super::*;
+use serde_json::{json, Value};
+
+const CASES: &str = include_str!("../../../testdata/quality.tsv");
+
+fn cases() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    CASES
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let fields: Vec<_> = line.split('\t').collect();
+            assert_eq!(fields.len(), 3, "{line}");
+            assert!(
+                fields[1].is_ascii() && fields.iter().all(|s| !s.is_empty()),
+                "{line}"
+            );
+            (fields[0], fields[1], fields[2])
+        })
+}
+
+#[derive(Default)]
+struct Report(Vec<Value>);
+
+impl Report {
+    fn observe(&mut self, group: &str, raw: &str, want: &str, actual: &str) {
+        self.0
+            .push(json!({"group":group,"input":raw,"expected":want,"actual":actual}));
+    }
+
+    fn save(self) {
+        let path = std::env::var_os("MOJIWEAVE_QUALITY_OUTPUT")
+            .expect("run via scripts/evaluate_quality.py");
+        fs::write(path, serde_json::to_vec_pretty(&self.0).unwrap()).unwrap();
+    }
+}
+
+fn preview_engine() -> (TempDir, EngineCore, tiny_http::Server) {
+    let (dir, mut core, server) = offline_core();
+    core.live_convert_enabled = true;
+    let mut lexicon = Lexicon::from_data("こんにちは\tword\t今日は\n".into());
+    lexicon.load_preview("きょう\t今日\nこんにち\t今日\nじどう\t自動\nじどうほかん\t自動補完\nもじ\t文字\nにゅうりょく\t入力\n");
+    core.lexicon = Arc::new(lexicon);
+    (dir, core, server)
+}
+
+#[test]
+fn composition_updates_on_each_keystroke() {
+    let (_dir, core, _server) = preview_engine();
+    let steps = include_str!("../../../testdata/composition.tsv");
+    assert_eq!(steps.lines().count(), 10);
+    for step in steps.lines() {
+        let (key, want) = step.split_once('\t').unwrap();
+        let ch = key.parse::<char>().unwrap();
+        let response = core.handle(EngineRequest::KeyDown {
+            session_id: 1,
+            vkey: ch.to_ascii_uppercase() as u16,
+            ch: Some(ch),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot::default(),
+        });
+        assert_eq!(display(response), want, "after {ch}");
+    }
+    assert_eq!(display(send_vk(&core, 1, VK_BACK)), "じどうほか");
+    assert_eq!(commit(&core, 1), "じどうほか");
+}
+
+fn shown(core: &EngineCore, id: u64) -> String {
+    core.sessions.lock().unwrap()[&id].last_displayed.clone()
+}
+
+fn commit(core: &EngineCore, id: u64) -> String {
+    let EngineResponse::Commit { text } = send_vk(core, id, VK_RETURN) else {
+        panic!("expected commit for session {id}")
+    };
+    text
+}
+
+#[test]
+#[ignore = "run with scripts/evaluate_quality.py"]
+fn offline() {
+    let mut report = Report::default();
+    let (_dir, core, server) = preview_engine();
+    let mut id = 0;
+    // Check the Latin token independently of kanji choice on either side.
+    let terms = "OS os IME ime GPU gpu API api URL SQL ID UI AI PC USB HTTP HTTPS
+        WiFi iOS macOS Windows GitHub TypeScript OpenAI ChatGPT Python Google Rust
+        Excel Docker JavaScript Linux lol www w LOL GPT4 USB-C";
+    for term in terms.split_ascii_whitespace() {
+        let (group, expected) = match term {
+            "os" | "ime" | "gpu" | "api" => ("acronym", term.to_ascii_uppercase()),
+            "lol" | "www" | "w" => ("slang", term.to_owned()),
+            _ if term.bytes().all(|c| c.is_ascii_uppercase()) => ("uppercase", term.to_owned()),
+            _ => ("mixed", term.to_owned()),
+        };
+        for prefix in ["", "kyouha", "kyouha,"] {
+            for tail in ["de", "wo", "no", "ni", "demojiwonyuuryokusuru"] {
+                id += 1;
+                let raw = format!("{prefix}{term}{tail}");
+                send_str(&core, id, &raw);
+                report.observe(group, &raw, &expected, &shown(&core, id));
+            }
+        }
+    }
+    for n in [
+        1, 2, 3, 8, 15, 31, 35, 36, 37, 69, 70, 71, 72, 73, 74, 90, 143, 144, 145, 180,
+    ] {
+        for (mid, expected) in [
+            ("OS", "OS"),
+            ("AI", "AI"),
+            ("GPU", "GPU"),
+            ("API", "API"),
+            ("", ""),
+            ("kya", "きゃ"),
+            ("nno", "んお"),
+            ("tta", "った"),
+            ("nn", "ん"),
+            ("kki", "っき"),
+            ("!", "！"),
+            (",", "、"),
+        ] {
+            id += 1;
+            let raw = format!("{}{mid}kikikiki", "ka".repeat(n));
+            send_str(&core, id, &raw);
+            report.observe(
+                "length",
+                &raw,
+                &format!("{}{expected}きききき", "か".repeat(n)),
+                &shown(&core, id),
+            );
+        }
+    }
+    assert!(server.try_recv().unwrap().is_none());
+    for (group, raw, want) in cases().filter(|c| c.0 != "model") {
+        // Commits update the profile immediately. Never share it between cases.
+        let (_dir, engine, server) = preview_engine();
+        send_str(&engine, 1, raw);
+        let text = match group {
+            "preview" => shown(&engine, 1),
+            "literal" => commit(&engine, 1),
+            "shift_space" => {
+                send_str(&engine, 1, " ");
+                // Include a following character to make whitespace visible in TSV.
+                send_str(&engine, 1, "x");
+                commit(&engine, 1)
+            }
+            "backspace" => display(send_vk(&engine, 1, VK_BACK)),
+            "retype" => {
+                send_vk(&engine, 1, VK_BACK);
+                send_str(&engine, 1, "ma");
+                commit(&engine, 1)
+            }
+            _ => panic!("unknown quality case: {group}"),
+        };
+        report.observe(group, raw, want, &text);
+        assert!(server.try_recv().unwrap().is_none());
+    }
+
+    // A plausible but incorrect suffix arrives after typing, before Space.
+    for raw in ["kanji", "kyouhaOSdemojiwonyuuryokusuru"] {
+        let (_dir, engine, server) = preview_engine();
+        send_str(&engine, 1, raw);
+        let before = shown(&engine, 1);
+        cache_piece(&engine, "kanji", "漢字");
+        cache_piece(&engine, "kyouha", "今日は");
+        // Seed both the old unsplit reading and the new segment. Cancellation
+        // must restore the preedit even when the new segment is also wrong.
+        cache_piece(&engine, "demojiwonyuuryokusuru", "絵文字を入力する");
+        cache_piece(&engine, "mojiwonyuuryokusuru", "文字を入力する");
+        let converted = display(send_vk(&engine, 1, VK_SPACE));
+        if raw.starts_with("kyouha") {
+            assert_eq!(converted, "今日はOSで文字を入力する");
+        }
+        let restored = display(send_vk(&engine, 1, VK_ESCAPE));
+        report.observe("escape", raw, &before, &restored);
+        report.observe("cancel_commit", raw, &before, &commit(&engine, 1));
+        assert!(server.try_recv().unwrap().is_none());
+    }
+    report.save();
+}
+
+#[test]
+#[ignore = "opt in to synthetic requests on loopback with --models"]
+fn models() {
+    assert!(
+        std::env::var_os("MOJIWEAVE_QUALITY_OUTPUT").is_some(),
+        "use scripts/evaluate_quality.py --models to opt in"
+    );
+    let config = LlmConfig {
+        endpoint_url: "http://127.0.0.1:11434/api/chat".into(),
+        model: "gemma4:12b".into(),
+        zenz_url: Some("http://127.0.0.1:8081/v1/completions".into()),
+        api_key: None,
+        timeout_ms: 8000,
+    };
+    let (_dir, mut engine) = isolated_core(config, r#"{"snippets":{}}"#);
+    engine.live_convert_enabled = true;
+    let mut report = Report::default();
+    let ctx = ContextSnapshot::default();
+    engine.llm.preload_now();
+    engine
+        .llm
+        .convert_zenz("quality", &ctx, "カナ")
+        .expect("zenz unavailable");
+    for (raw, left, want) in [
+        ("demojiwonyuuryokusuru", "", "で文字を入力する"),
+        ("demojiwonyuuryokusuru", "今日はOS", "で文字を入力する"),
+        ("mojiwonyuuryokusuru", "今日はOSで", "文字を入力する"),
+    ] {
+        let context = ContextSnapshot {
+            left_context: left.into(),
+            ..Default::default()
+        };
+        let (reply, _) = engine
+            .llm
+            .convert_segmented("quality", &context, raw, &romaji_to_hiragana(raw), "")
+            .expect("Ollama unavailable");
+        report.observe(
+            "context",
+            &format!("{left}/{raw}"),
+            want,
+            &reply.clauses.concat(),
+        );
+    }
+    for (i, (_, raw, want)) in cases().filter(|c| c.0 == "model").enumerate() {
+        let id = i as u64 + 1;
+        let mut trace = Vec::new();
+        for ch in raw.chars() {
+            send_str(&engine, id, &ch.to_string());
+            trace.push(shown(&engine, id));
+            std::thread::sleep(Duration::from_millis(90));
+        }
+        report.observe("live", raw, want, &shown(&engine, id));
+        report.0.last_mut().unwrap()["trace"] = json!(trace);
+        std::thread::sleep(Duration::from_millis(500));
+        report.observe("space", raw, want, &display(send_vk(&engine, id, VK_SPACE)));
+        engine.handle(EngineRequest::Reset { session_id: id });
+    }
+    report.save();
+}
