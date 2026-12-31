@@ -17,16 +17,28 @@ jobs:
       - uses: actions/checkout@v4
       - name: Exercise optimized engine and protocol
         run: cargo test --locked --workspace --release
-      - name: Measure offline input and commit latency
+      - name: Check out comparison revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
+          path: .ci-base
+          persist-credentials: false
+      - name: Compare offline release latency against base
+        run: |
+          python3 -B scripts/test_compare_latency.py
+          python3 -B scripts/compare_latency.py .ci-base
+      - name: Report persistence costs and offline candidate quality
+        if: success() || failure()
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --release -p ime-engine session::tests::offline_input_latency -- --exact --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/latency.log"
-          echo '### Offline engine latency (release, no model)' >> "$GITHUB_STEP_SUMMARY"
-          for phase in typing_4_keys enter; do
-            grep -oE "latency $phase .*p99=[0-9.]+" "$RUNNER_TEMP/latency.log" >> "$GITHUB_STEP_SUMMARY"
+          cargo test --locked --release -p ime-engine session::tests::persistence_phase_latency -- --exact --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/phase.log"
+          cargo test --locked --release -p ime-engine session::tests::offline_conversion_quality -- --exact --nocapture --test-threads=1 | tee "$RUNNER_TEMP/quality.log"
+          for phase in profile training sqlite; do
+            grep -oE "latency $phase .*p99=[0-9.]+" "$RUNNER_TEMP/phase.log" >> "$GITHUB_STEP_SUMMARY"
             echo >> "$GITHUB_STEP_SUMMARY"
           done
+          grep -oE 'offline quality top1=[0-9]+/[0-9]+ top3=[0-9]+/[0-9]+' "$RUNNER_TEMP/quality.log" >> "$GITHUB_STEP_SUMMARY"
 
   test:
     strategy:

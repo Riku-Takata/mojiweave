@@ -84,6 +84,7 @@ pub(super) struct SessionState {
     pub(super) clauses: Vec<ClauseState>,
     pub(super) active_clause: usize,
     pub(super) live_gen: u64,
+    pub(super) pending_request: Option<Arc<()>>,
     /// Exact pre-conversion text most recently displayed to the user (WYSIWYG Enter commit).
     pub(super) last_displayed: String,
     /// Most recent commit `(raw_buffer, committed_text)` for `Ctrl+Backspace` undo.
@@ -171,3 +172,94 @@ impl Drop for InteractiveSlot {
     }
 }
 
+pub(super) enum PendingNetwork {
+    InitialConvert(String, bool, u64),
+    ClauseAlts {
+        active_idx: usize,
+        before: String,
+        target: String,
+        after: String,
+        full_kana: String,
+    },
+}
+
+pub(super) struct Alternatives {
+    pub(super) model: Vec<String>,
+    pub(super) dictionary: Vec<String>,
+    pub(super) pending: Option<mpsc::Receiver<Vec<String>>>,
+}
+
+impl SessionState {
+    pub(super) fn plan_conversion(&self, vkey: u16, shift: bool) -> Option<PendingNetwork> {
+        use super::{romaji_to_hiragana, VK_DOWN, VK_SPACE, VK_TAB};
+        if matches!(vkey, VK_SPACE | VK_TAB)
+            && !shift
+            && !self.raw_buffer.is_empty()
+            && !self.converting
+        {
+            Some(PendingNetwork::InitialConvert(
+                self.raw_buffer.clone(),
+                vkey == VK_TAB,
+                self.live_gen,
+            ))
+        } else if self.converting
+            && matches!(vkey, VK_SPACE | VK_TAB | VK_DOWN)
+            && !shift
+            && self
+                .clauses
+                .get(self.active_clause)
+                .map(|c| !c.fetched_alts)
+                .unwrap_or(false)
+        {
+            let (before, target, after) = self.surrounding_for_active();
+            let full_kana = romaji_to_hiragana(&self.raw_buffer);
+            Some(PendingNetwork::ClauseAlts {
+                active_idx: self.active_clause,
+                before,
+                target,
+                after,
+                full_kana,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn accept_request(&mut self, token: &Arc<()>) -> bool {
+        if self
+            .pending_request
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, token))
+        {
+            self.pending_request = None;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn begin_conversion(&mut self, context: ContextSnapshot, clauses: Vec<ClauseState>) {
+        self.left_context = context.left_context.clone();
+        self.caret_rect = context.caret_rect;
+        self.last_context = context;
+        self.converting = true;
+        self.clauses = clauses;
+        self.active_clause = 0;
+        self.initial_ai_proposal = Some(self.full_display_text());
+    }
+}
+
+impl ClauseState {
+    pub(super) fn apply_alternatives(&mut self, alts: Alternatives) {
+        self.pending_alts = alts.pending;
+        for text in alts.model {
+            self.push_unique(text, CandidateKind::AiBest);
+        }
+        for text in alts.dictionary {
+            self.push_unique(text, CandidateKind::Kanji);
+        }
+        self.fetched_alts = true;
+        if self.candidates.len() > 1 {
+            self.selected_index = (self.selected_index + 1) % self.candidates.len();
+        }
+    }
+}
