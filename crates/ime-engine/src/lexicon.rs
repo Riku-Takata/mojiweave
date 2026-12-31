@@ -15,10 +15,10 @@ pub struct Lexicon {
 
 impl Lexicon {
     pub fn load() -> Self {
-        Self::load_from(&crate::paths::app_root_dir())
+        Self::load_from(&crate::paths::app_root_dir(), Self::generate_preview)
     }
 
-    fn load_from(root: &Path) -> Self {
+    fn load_from(root: &Path, generate: impl FnOnce(&Path) -> bool + Send + 'static) -> Self {
         let path = root.join("data/lexicon.tsv");
         match std::fs::read_to_string(&path) {
             Ok(data) => {
@@ -26,9 +26,20 @@ impl Lexicon {
                 let index = path.with_file_name("preview.tsv");
                 match std::fs::read_to_string(&index) {
                     Ok(text) => result.load_preview(&text),
-                    #[cfg(windows)]
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        result.generate_preview(root, index);
+                        let preview = Arc::clone(&result.preview);
+                        let root = root.to_owned();
+                        // Keep IPC available while the generator downloads its source dictionaries.
+                        let worker = std::thread::Builder::new().spawn(move || {
+                            if generate(&root) {
+                                Self::publish_preview(&preview, &index);
+                            } else {
+                                eprintln!("Optional preview dictionary generation failed");
+                            }
+                        });
+                        if let Err(e) = worker {
+                            eprintln!("Could not start preview dictionary generator: {e}");
+                        }
                     }
                     Err(_) => {}
                 }
@@ -57,37 +68,20 @@ impl Lexicon {
         }
     }
 
-    #[cfg(windows)]
-    fn generate_preview(&self, root: &Path, index: std::path::PathBuf) {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let script = root.join("scripts/build_preview.py");
-        if !script.is_file() {
-            return;
+    fn generate_preview(root: &Path) -> bool {
+        // Installed runtimes may contain only the engine and data directory.
+        const SCRIPT: &str = include_str!("../../../scripts/build_preview.py");
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut command = std::process::Command::new(python);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let preview = Arc::clone(&self.preview);
-        let root = root.to_owned();
-        // Keep IPC available while the generator downloads its source dictionaries.
-        let worker = std::thread::Builder::new().spawn(move || {
-            let status = std::process::Command::new("python")
-                .args(["-I", "-B"])
-                .arg(script)
-                .current_dir(root)
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-            if !matches!(status, Ok(s) if s.success()) {
-                eprintln!("Optional preview dictionary generation failed");
-                return;
-            }
-            Self::publish_preview(&preview, &index);
-        });
-        if let Err(e) = worker {
-            eprintln!("Could not start preview dictionary generator: {e}");
-        }
+        command.args(["-I", "-B", "-c", SCRIPT]).current_dir(root);
+        matches!(command.status(), Ok(status) if status.success())
     }
 
-    #[cfg(windows)]
     fn publish_preview(preview: &OnceLock<Preview>, index: &Path) {
         if let Ok(text) = std::fs::read_to_string(index) {
             let _ = preview.set(Self::parse_preview(&text));
@@ -389,24 +383,44 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(windows)]
     fn missing_preview_can_be_loaded_without_restarting() {
+        use std::time::{Duration, Instant};
+
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");
         std::fs::create_dir(&data).unwrap();
-        std::fs::write(data.join("lexicon.tsv"), "じどう\tword\t自動\n").unwrap();
-        let dict = Lexicon::load_from(root.path());
-        assert_eq!(dict.short_preview("じどう"), None);
+        std::fs::write(data.join("lexicon.tsv"), "もじ\tword\t文字\n").unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let dict = Lexicon::load_from(root.path(), move |root| {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::fs::write(
+                root.join("data/preview.tsv"),
+                "じどうほかん\t自動補完\nもじ\t文字\nにゅうりょく\t入力\n",
+            )
+            .is_ok()
+        });
+        assert_eq!(dict.short_preview("もじ"), None);
+        assert_eq!(dict.lookup("もじ", "word"), ["文字"]);
+        release.send(()).unwrap();
 
-        let index = data.join("preview.tsv");
-        std::fs::write(&index, "じどう\t自動\n").unwrap();
-        Lexicon::publish_preview(&dict.preview, &index);
-        assert_eq!(dict.short_preview("じどう").as_deref(), Some("自動"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dict.short_preview("もじ").is_none() {
+            assert!(Instant::now() < deadline, "preview generation timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(
-            Lexicon::load_from(root.path())
-                .short_preview("じどう")
+            dict.short_preview("じどうほかん").as_deref(),
+            Some("自動補完")
+        );
+        assert_eq!(
+            dict.short_preview("もじをにゅうりょくする").as_deref(),
+            Some("文字を入力する")
+        );
+        assert_eq!(
+            Lexicon::load_from(root.path(), |_| false)
+                .short_preview("もじ")
                 .as_deref(),
-            Some("自動")
+            Some("文字")
         );
     }
 
