@@ -42,7 +42,24 @@ if [[ -n "$(git status --porcelain 2>/dev/null)" ]]; then
     exit 0
 fi
 
+pending="$LOG_DIR/auto-sync.pending"
+
+install_pending() {
+    [[ -f "$pending" && "${MOJIWEAVE_AUTO_SYNC_NO_BUILD:-0}" != 1 ]] || return 0
+    log "BUILD: running macos/build-and-install.sh..."
+    if MOJIWEAVE_WAIT_FOR_SWITCH=1 MOJIWEAVE_DOWNLOAD_LEXICON=0 "$ROOT_DIR/macos/build-and-install.sh" >> "$LOG_FILE" 2>&1; then
+        rm -f "$pending"
+        log "REBUILT: macOS runtime and AiIme.app updated."
+    elif [[ $? == 75 ]]; then
+        log "DEFERRED: waiting for composition to finish."
+    else
+        log "ERROR: installation failed; retrying on next sync."
+        exit 1
+    fi
+}
+
 if ! git fetch --quiet origin "$BRANCH" 2>/dev/null; then
+    install_pending
     log "WARN: git fetch origin $BRANCH failed (offline or auth error)."
     exit 0
 fi
@@ -50,6 +67,7 @@ fi
 local_head="$(git rev-parse HEAD)"
 remote_head="$(git rev-parse "origin/$BRANCH")"
 if [[ "$local_head" == "$remote_head" ]]; then
+    install_pending
     exit 0
 fi
 
@@ -67,11 +85,6 @@ if [[ "${MOJIWEAVE_AUTO_SYNC_NO_BUILD:-0}" == "1" ]]; then
 fi
 
 if printf '%s\n' "$changed_files" | grep -Eq '^(crates/|macos/|Cargo\.toml$|Cargo\.lock$)'; then
-    log "BUILD: running macos/build-and-install.sh..."
-    if MOJIWEAVE_DOWNLOAD_LEXICON=0 "$ROOT_DIR/macos/build-and-install.sh" >> "$LOG_FILE" 2>&1; then
-        log "REBUILT: macOS runtime and AiIme.app updated."
-    else
-        log "ERROR: macos/build-and-install.sh failed."
-        exit 1
-    fi
+    touch "$pending"
 fi
+install_pending

@@ -11,6 +11,8 @@ $logDir = Join-Path $root "logs"
 $logFile = Join-Path $logDir "auto-sync.log"
 $prevLogFile = Join-Path $logDir "auto-sync.previous.log"
 $lockFile = Join-Path $logDir "auto-sync.lock"
+$pending = Join-Path $logDir "auto-sync.pending"
+$installLock = $null
 
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 
@@ -55,7 +57,7 @@ try {
 
         $localHead = (& git rev-parse HEAD).Trim()
         $remoteHead = (& git rev-parse "origin/$Branch").Trim()
-        if ($localHead -eq $remoteHead) {
+        if ($localHead -eq $remoteHead -and !(Test-Path $pending)) {
             exit 0
         }
 
@@ -78,7 +80,7 @@ try {
             exit 0
         }
 
-        $needsEngineRebuild = $false
+        $needsEngineRebuild = Test-Path $pending
         $tipChanged = $false
         foreach ($f in $changedFiles) {
             if ($f -match '^(crates/ime-engine/|crates/protocol/|Cargo\.toml$|Cargo\.lock$)') {
@@ -94,6 +96,7 @@ try {
         }
 
         if ($needsEngineRebuild) {
+            Set-Content -Path $pending -Value $remoteHead -Encoding ASCII
             Write-SyncLog "BUILD: building ime-engine in staging target dir..."
             $stagingTarget = Join-Path $root "target\auto-sync-staging"
             $prevEap = $ErrorActionPreference
@@ -114,6 +117,15 @@ try {
             $releaseDir = Join-Path $root "target\release"
             $releaseExe = Join-Path $releaseDir "ime-engine.exe"
             New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
+
+            try {
+                $installLock = [System.IO.File]::Open((Join-Path $logDir "composition.lock"),
+                    [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite,
+                    [System.IO.FileShare]::None)
+            } catch [System.IO.IOException] {
+                Write-SyncLog "DEFERRED: cannot acquire composition lock; retrying on next sync."
+                exit 0
+            }
 
             $allEngineProcs = @(Get-CimInstance Win32_Process -Filter "Name='ime-engine.exe'" -ErrorAction SilentlyContinue)
             $normalRunning = $false
@@ -167,8 +179,10 @@ try {
             } else {
                 Write-SyncLog "BUILT: ime-engine.exe updated (engine was not running)."
             }
+            Remove-Item -Path $pending -Force -ErrorAction SilentlyContinue
         }
     } finally {
+        if ($null -ne $installLock) { $installLock.Dispose() }
         Pop-Location
     }
 } finally {

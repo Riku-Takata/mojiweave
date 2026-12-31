@@ -61,4 +61,11 @@ jobs:
       - run: cargo test --locked --workspace
       - name: Build and verify the signed InputMethodKit bundle
         if: runner.os == 'macOS'
-        run: ./macos/build-app.sh "$RUNNER_TEMP/AiIme.app"
+        run: |
+          ./macos/build-app.sh "$RUNNER_TEMP/AiIme.app"
+          bash macos/Tests/install-lock.sh
+      - name: Validate Windows updater syntax
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          [void][scriptblock]::Create((Get-Content scripts/auto-sync.ps1 -Raw))
