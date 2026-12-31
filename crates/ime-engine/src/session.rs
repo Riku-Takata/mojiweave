@@ -208,7 +208,7 @@ pub struct EngineCore {
     snippets: Arc<PersonalSnippets>,
     training_log: Arc<TrainingLogger>,
     storage: Arc<StructuredStorage>,
-    lexicon: Lexicon,
+    lexicon: Arc<Lexicon>,
     ui: CandidateUiHandle,
     sync: Option<Arc<SyncHandle>>,
 }
@@ -238,7 +238,7 @@ impl EngineCore {
             snippets,
             training_log,
             storage,
-            lexicon,
+            lexicon: Arc::new(lexicon),
             ui,
             sync: None,
         }
@@ -350,6 +350,7 @@ impl EngineCore {
 
         let gens_arc = self.prefetch_gen.clone();
         let llm = self.llm.clone();
+        let lexicon = self.lexicon.clone();
         let profiler = self.profiler.clone();
         let snippets = self.snippets.clone();
         let cache_arc = self.conversion_cache.clone();
@@ -381,7 +382,7 @@ impl EngineCore {
                 reading,
                 &profile_snippet,
             ) {
-                Self::restore_model_suffix(&mut res.clauses, &mut res.extra_candidates, suffix);
+                Self::normalize_model_result(&lexicon, reading, suffix, &mut res);
                 if !res.clauses.is_empty() {
                     println!(
                         "[PREFETCH ready] raw=\"{raw_owned}\" -> {:?} ({} ms)",
@@ -1308,6 +1309,28 @@ impl EngineCore {
         vec![clause(names)]
     }
 
+    fn normalize_model_result(
+        lexicon: &Lexicon,
+        reading: &str,
+        suffix: &str,
+        result: &mut crate::llm::ConversionResult,
+    ) {
+        // Some models put whole-reading alternatives on the first line.
+        if result.clauses.len() > 1 {
+            let words = lexicon.lookup(reading, "word");
+            if result
+                .clauses
+                .iter()
+                .all(|text| words.contains(&text.as_str()))
+            {
+                let mut alternatives = result.clauses.split_off(1);
+                alternatives.append(&mut result.extra_candidates);
+                result.extra_candidates = alternatives;
+            }
+        }
+        Self::restore_model_suffix(&mut result.clauses, &mut result.extra_candidates, suffix);
+    }
+
     fn restore_model_suffix(clauses: &mut Vec<String>, extras: &mut [String], suffix: &str) {
         if suffix.is_empty() {
             return;
@@ -1475,6 +1498,7 @@ impl EngineCore {
             let started = Instant::now();
             let deadline = started + INTERACTIVE_WAIT;
             let llm = self.llm.clone();
+            let lexicon = self.lexicon.clone();
             let cache = self.conversion_cache.clone();
             let ctx = context.clone();
             let model_body = body.to_owned();
@@ -1490,11 +1514,7 @@ impl EngineCore {
                     &profile_snippet,
                 ) {
                     if !res.clauses.is_empty() {
-                        Self::restore_model_suffix(
-                            &mut res.clauses,
-                            &mut res.extra_candidates,
-                            &model_suffix,
-                        );
+                        Self::normalize_model_result(&lexicon, &reading, &model_suffix, &mut res);
                         if let Ok(mut cache) = cache.lock() {
                             if cache.len() >= 512 {
                                 cache.clear();
@@ -2358,8 +2378,9 @@ mod tests {
     #[test]
     fn tab_splits_unlisted_names_and_learns_the_full_selection() {
         let (_dir, mut core, server) = offline_core();
-        core.lexicon =
-            Lexicon::from_data("はな\tgiven\t華\t花\nやまだ\tsurname\t山田\t山多\n".into());
+        core.lexicon = Arc::new(Lexicon::from_data(
+            "はな\tgiven\t華\t花\nやまだ\tsurname\t山田\t山多\n".into(),
+        ));
         send_str(&core, 1, "yamadahana");
         assert_eq!(display(send_vk(&core, 1, VK_TAB)), "山田華");
         assert_eq!(display(send_vk(&core, 1, 0x32)), "山多華");
@@ -2377,7 +2398,9 @@ mod tests {
     #[test]
     fn full_person_matches_survive_model_segmentation() {
         let (_dir, mut core, server) = offline_core();
-        core.lexicon = Lexicon::from_data("なつめそうせき\tperson\t夏目漱石".into());
+        core.lexicon = Arc::new(Lexicon::from_data(
+            "なつめそうせき\tperson\t夏目漱石".into(),
+        ));
         let reply = reply_once(server, "夏目|そうせき");
         send_str(&core, 1, "natsumesouseki");
         assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "夏目漱石");
@@ -2386,9 +2409,35 @@ mod tests {
     }
 
     #[test]
+    fn first_line_homophones_form_one_clause_in_model_order() {
+        let (_dir, mut core, server) = offline_core();
+        core.lexicon = Arc::new(Lexicon::from_data("はし\tword\t箸\t橋\t端".into()));
+        let reply = reply_once(server, "橋|端|端|橋\n箸|端");
+        send_str(&core, 1, "hashi");
+        assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "橋");
+        assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "端");
+        assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "箸");
+        reply.join().unwrap();
+    }
+
+    #[test]
+    fn partial_dictionary_match_preserves_segmentation() {
+        let (_dir, mut core, server) = offline_core();
+        core.lexicon = Arc::new(Lexicon::from_data("はし\tword\t橋\t端".into()));
+        let reply = reply_once(server, "橋|を渡る");
+        let clauses = core.build_initial_clauses(&ContextSnapshot::default(), "hashi", false, None);
+        assert_eq!(clauses.len(), 2);
+        assert_eq!(clauses[0].current_text(), "橋");
+        assert_eq!(clauses[1].current_text(), "を渡る");
+        reply.join().unwrap();
+    }
+
+    #[test]
     fn dictionary_augments_model_without_duplicates() {
         let (_dir, mut core, server) = offline_core();
-        core.lexicon = Lexicon::from_data("こうかい\tword\t公開\t航海\t後悔".into());
+        core.lexicon = Arc::new(Lexicon::from_data(
+            "こうかい\tword\t公開\t航海\t後悔".into(),
+        ));
         let reply = reply_once(server, "公開");
         send_str(&core, 1, "koukai");
         assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "公開");
@@ -2400,9 +2449,9 @@ mod tests {
     #[test]
     fn numbered_selection_uses_current_page_after_wrapping() {
         let (_dir, mut core, _server) = offline_core();
-        core.lexicon = Lexicon::from_data(
+        core.lexicon = Arc::new(Lexicon::from_data(
             "あい\tgiven\t愛\t藍\t亜衣\t亜依\t愛衣\t愛依\t愛唯\t亜伊\t愛伊".into(),
-        );
+        ));
         send_str(&core, 1, "ai");
         assert_eq!(display(send_vk(&core, 1, VK_TAB)), "愛");
         assert_eq!(display(send_vk(&core, 1, VK_UP)), "愛伊");
@@ -2458,7 +2507,7 @@ mod tests {
     #[test]
     fn slow_alternatives_cycle_local_candidates_before_late_model_result() {
         let (_dir, mut core, server) = offline_core();
-        core.lexicon = Lexicon::from_data("???\tword\t??\t??\n".into());
+        core.lexicon = Arc::new(Lexicon::from_data("???\tword\t??\t??\n".into()));
         let (release, wait) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let first = server
@@ -2515,7 +2564,9 @@ mod tests {
     #[test]
     fn multi_clause_alternatives_include_lexicon_homophones_and_pass_reading() {
         let (_dir, mut core, server) = offline_core();
-        core.lexicon = Lexicon::from_data("かんじ\tword\t完治\t幹事\t感じ\t漢字\n".into());
+        core.lexicon = Arc::new(Lexicon::from_data(
+            "かんじ\tword\t完治\t幹事\t感じ\t漢字\n".into(),
+        ));
         let worker = std::thread::spawn(move || {
             let mut first = server.recv().unwrap();
             let mut body1 = String::new();
