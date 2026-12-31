@@ -1,7 +1,8 @@
 use super::state::{ClauseState, SessionState, FALLBACK_WAIT};
 use super::EngineCore;
 use crate::romaji::{
-    canonical_acronym, inline_term, is_ascii_literal, romaji_to_hiragana, smart_live_preview, starts_with_particle,
+    canonical_acronym, inline_term, is_ascii_literal, romaji_to_hiragana, smart_live_preview,
+    starts_with_particle, PARTICLES,
 };
 use protocol::{Candidate, CandidateKind, ContextSnapshot};
 use std::time::Instant;
@@ -18,9 +19,14 @@ pub(super) struct Prefix {
     converted: bool,
 }
 
-fn acronym(raw: &str) -> Option<String> {
+fn standalone_term(raw: &str) -> Option<String> {
     if is_uppercase(raw) {
         return Some(raw.to_owned());
+    }
+    if let Some((len, term)) = inline_term(raw, "") {
+        if len == raw.len() {
+            return Some(term.to_owned());
+        }
     }
     canonical_acronym(raw).map(str::to_owned)
 }
@@ -181,13 +187,29 @@ impl EngineCore {
             display.push_str(&prefix.display);
         }
         let tail = &st.raw_buffer[start..];
-        if let Some(term) = acronym(tail) {
+        if let Some(term) = standalone_term(tail) {
             display.push_str(&term);
         } else if let Some((term, pending)) = pending_particle(tail) {
             display.push_str(term);
             display.push_str(pending);
         } else {
-            display.push_str(&self.render_live_display(id, tail, st.live_gen, context));
+            let mut preview = self.render_live_display(id, tail, st.live_gen, context);
+            // Keep full-reading results ahead of the dictionary fallback.
+            if self.live_convert_enabled
+                && starts_with_particle(tail)
+                && st.prefixes.last().is_some_and(|p| p.converted && p.display.is_ascii())
+                && preview == smart_live_preview(tail)
+                && !private.contains_in(tail)
+                && self.snippets.lookup(tail, &romaji_to_hiragana(tail)).is_empty()
+            {
+                if let Some(particle) = PARTICLES.iter().find(|p| tail.starts_with(**p)) {
+                    let rest = &tail[particle.len()..];
+                    if let Some(word) = self.lexicon.short_preview(&romaji_to_hiragana(rest)) {
+                        preview = romaji_to_hiragana(particle) + &word;
+                    }
+                }
+            }
+            display.push_str(&preview);
             if prefetch {
                 self.maybe_spawn_live_convert(id, tail, st.live_gen, context);
                 self.schedule_speculative_prefetch(id, tail, context);
@@ -206,7 +228,7 @@ impl EngineCore {
         displayed: &str,
     ) -> Vec<ClauseState> {
         if names_only
-            || (prefixes.is_empty() && !is_uppercase(raw))
+            || (prefixes.is_empty() && standalone_term(raw).is_none())
             || self.snippets.private_values().contains_in(raw)
             || !self
                 .snippets
@@ -224,7 +246,7 @@ impl EngineCore {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| smart_live_preview(tail)),
-            converted: is_uppercase(tail),
+            converted: standalone_term(tail).is_some(),
         });
         let mut clauses = Vec::new();
         let mut start = 0;
