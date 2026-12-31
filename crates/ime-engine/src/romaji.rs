@@ -254,53 +254,6 @@ fn english_particle_boundary(input: &str) -> Option<usize> {
     None
 }
 
-/// Correct repeated vowels only in polite endings, keeping literal input
-/// available as an alternative. Do not rewrite a longer word like でえすけ.
-fn correct_polite_endings(
-    input: &str,
-    endings: &[(&str, &str)],
-    particles: &[&str],
-    punctuation: &[char],
-) -> String {
-    let mut result = input.to_owned();
-    for &(typo, normal) in endings {
-        let mut offset = 0;
-        while let Some(pos) = result[offset..].find(typo) {
-            let start = offset + pos;
-            let end = start + typo.len();
-            let mut tail = &result[end..];
-            while let Some(next) = particles.iter().find_map(|s| tail.strip_prefix(s)) {
-                tail = next;
-            }
-            if tail.is_empty() || tail.starts_with(punctuation) {
-                result.replace_range(start..end, normal);
-                offset = start + normal.len();
-            } else {
-                offset = end;
-            }
-        }
-    }
-    result
-}
-
-pub fn correct_endings(kana: &str) -> String {
-    correct_polite_endings(
-        kana,
-        &[("でえす", "です"), ("まあす", "ます"), ("でえした", "でした")],
-        &["よ", "ね", "か", "な"],
-        &['。', '、', '！', '？', '!', '?'],
-    )
-}
-
-pub fn correct_raw_endings(raw: &str) -> String {
-    correct_polite_endings(
-        raw,
-        &[("deesu", "desu"), ("maasu", "masu"), ("deeshita", "deshita")],
-        &["yo", "ne", "ka", "na"],
-        &['.', ',', '!', '?'],
-    )
-}
-
 /// 0ms real-time preview while typing:
 /// - Recognizes common lowercase tech/research acronyms ("ime" -> "IME", "api" -> "API", "vram" -> "VRAM")
 /// - Keeps pure English commands/paths ("docker compose", "git status", "docker") as raw ASCII

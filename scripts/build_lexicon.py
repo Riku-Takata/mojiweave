@@ -30,6 +30,25 @@ def entries(source, names):
                      if node.text in TYPES}
         spellings = {node.findtext("keb"): node.find("ke_pri") is not None
                      for node in entry.findall("k_ele")}
+        if not names:
+            # Keep kana-only readings for spelling checks, including function
+            # words that have no kanji candidate in the conversion index.
+            tags = {node.text for node in entry.findall("sense/pos")}
+            for node in entry.findall("r_ele"):
+                reading = node.findtext("reb", "")
+                if not reading or not all("ぁ" <= c <= "ゖ" or c == "ー" for c in reading):
+                    continue
+                if "particle" in tags and node.find("re_pri") is not None:
+                    yield reading, "particle", reading, False
+                if tags & {"auxiliary verb", "auxiliary", "copula"}:
+                    yield reading, "aux", reading, False
+                    # Conjugate auxiliary verbs with a -す ending.
+                    if reading.endswith("す") and len(reading) > 1:
+                        for suffix in ("した", "して", "し", "せん", "しょう"):
+                            form = reading[:-1] + suffix
+                            yield form, "aux", form, False
+                if not spellings and node.find("re_pri") is not None:
+                    yield reading, "kana", reading, True
         if kinds and spellings:
             for node in entry.findall("r_ele"):
                 reading = node.findtext("reb", "")

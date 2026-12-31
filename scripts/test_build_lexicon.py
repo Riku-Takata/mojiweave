@@ -6,6 +6,16 @@ from build_lexicon import build
 
 
 class LexiconTest(unittest.TestCase):
+    def test_grammar_index_from_parts_of_speech(self):
+        words = io.StringIO("""<JMdict>
+        <entry><r_ele><reb>ます</reb></r_ele><sense><pos>auxiliary verb</pos></sense></entry>
+        <entry><r_ele><reb>ね</reb><re_pri>ichi1</re_pri></r_ele><sense><pos>particle</pos></sense></entry>
+        </JMdict>""")
+        output = io.StringIO()
+        build(words, io.StringIO("<names/>"), output)
+        self.assertIn("ました\taux\tました", output.getvalue())
+        self.assertIn("ね\tparticle\tね", output.getvalue())
+
     def test_kanji_readings(self):
         kanji = io.StringIO("""<kanjidic2><character><literal>書</literal><misc><grade>2</grade></misc>
         <reading_meaning><rmgroup><reading r_type="ja_on">ショ</reading>

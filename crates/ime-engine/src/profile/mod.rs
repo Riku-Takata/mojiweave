@@ -21,6 +21,8 @@ fn is_zero(v: &u64) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LearnedEntry {
+    #[serde(skip)]
+    reading: std::sync::OnceLock<String>,
     pub raw: String,
     pub text: String,
     pub count: u32,
@@ -267,6 +269,7 @@ impl UserProfiler {
         let key = make_key(raw, text);
         if let Ok(mut map) = self.entries.lock() {
             let entry = map.entry(key).or_insert_with(|| LearnedEntry {
+                reading: Default::default(),
                 raw: raw.to_string(),
                 text: text.to_string(),
                 count: 0,
@@ -314,26 +317,25 @@ impl UserProfiler {
             .collect()
     }
 
-    /// Only consider complete, previously confirmed readings in a longer input.
+    /// Match the reading, including alternate romaji spellings. The caller
+    /// verifies the surface form against the name dictionary before applying it.
     pub fn embedded_readings(&self, raw: &str, private: &PrivateValues) -> Vec<String> {
         let Ok(map) = self.entries.lock() else { return vec![] };
         let mut readings = Vec::new();
+        let mut kana = None;
         for entry in map.values() {
-            if entry.raw.len() < 4 || entry.raw.len() >= raw.len()
-                || !entry.raw.bytes().all(|b| b.is_ascii_lowercase())
-                || !entry.is_active() || !entry.is_shareable(private)
+            if entry.raw.len() < 2 || entry.raw == raw || !entry.is_active()
+                || !entry.is_shareable(private) || !entry.raw.bytes().all(|b| b.is_ascii_lowercase())
+                || !entry.text.chars().any(|c| ('一'..='龯').contains(&c))
             {
                 continue;
             }
-            if raw.match_indices(&entry.raw).any(|(offset, _)| {
-                let before = &raw[..offset];
-                let after = &raw[offset + entry.raw.len()..];
-                (before.is_empty() || before.ends_with(['a', 'i', 'u', 'e', 'o', '.', ',', '!', '?']))
-                    && (after.is_empty() || after.starts_with(['.', ',', '!', '?'])
-                        || crate::romaji::starts_with_particle(after)
-                        || after.starts_with("desu") || after.starts_with("deesu")
-                        || after.starts_with("san") || after.starts_with("sama"))
-            }) {
+            let reading = entry.reading.get_or_init(|| romaji_to_hiragana(&entry.raw));
+            if reading.chars().count() < 2 || reading.is_ascii() {
+                continue;
+            }
+            let input = kana.get_or_insert_with(|| crate::romaji::romaji_to_hiragana(raw));
+            if input.contains(reading.as_str()) {
                 readings.push(entry.raw.clone());
             }
         }

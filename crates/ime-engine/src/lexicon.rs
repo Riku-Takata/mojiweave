@@ -64,14 +64,25 @@ impl Lexicon {
         None
     }
 
+    /// Find the split supported by the selected spelling, even when a longer
+    /// surname happens to match the same reading.
+    pub fn name_parts<'a>(&self, reading: &'a str, text: &str) -> Option<(&'a str, &'a str)> {
+        for (i, _) in reading.char_indices().skip(1) {
+            let (family, given) = reading.split_at(i);
+            for surname in self.lookup(family, "surname") {
+                if let Some(rest) = text.strip_prefix(surname) {
+                    if self.lookup(given, "given").contains(&rest) {
+                        return Some((family, given));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn matches_name(&self, reading: &str, text: &str) -> bool {
         self.lookup(reading, "person").contains(&text)
-            || self.split_name(reading).is_some_and(|(surnames, given)| {
-                surnames.iter().any(|s| {
-                    text.strip_prefix(s)
-                        .is_some_and(|rest| given.contains(&rest))
-                })
-            })
+            || self.name_parts(reading, text).is_some()
     }
 
     fn spellings(&self, reading: &str, kind: &str) -> Vec<&str> {

@@ -7,6 +7,7 @@ use protocol::PIPE_NAME as IPC_ENDPOINT;
 use protocol::UNIX_SOCKET_PATH as IPC_ENDPOINT;
 
 mod candidate_ui;
+mod correction;
 mod diagnostics;
 mod emoji;
 mod lexicon;

@@ -23,52 +23,70 @@ impl EngineCore {
         }
         for key in self.profiler.embedded_readings(raw, &private) {
             let reading = romaji_to_hiragana(&key);
-            let Some((surnames, given)) = self.lexicon.split_name(&reading) else {
-                continue;
-            };
             let Some(preferred) = self.profiler.lookup_exact(&key, &private).into_iter().next()
             else {
                 continue;
             };
-            if !self.lexicon.matches_name(&reading, &preferred) {
+            let parts = self.lexicon.name_parts(&reading, &preferred);
+            let people = self.lexicon.lookup(&reading, "person");
+            if parts.is_none() && !people.contains(&preferred.as_str()) {
                 continue;
             }
-            let joined = segments.concat();
-            if joined.contains(&preferred) && raw.matches(&key).count() == 1 {
-                continue;
-            }
-            let mut found = joined.find(&reading).map(|start| (start, reading.len()));
-            for surname in surnames {
-                if !joined.contains(surname) {
-                    continue;
+            let reading_count = romaji_to_hiragana(raw).matches(&reading).count();
+            for _ in 0..reading_count {
+                let joined = segments.concat();
+                let mut found = None;
+                let preferred_count = joined.matches(&preferred).count();
+
+                if preferred_count >= reading_count {
+                    break;
                 }
-                for name in &given {
-                    let variant = format!("{surname}{name}");
+                let mut consider = |variant: &str| {
                     if variant == preferred {
-                        continue;
+                        return;
                     }
-                    if let Some(start) = joined.find(&variant) {
+                    if let Some(start) = joined.find(variant) {
                         if found.is_none_or(|(_, len)| variant.len() > len) {
                             found = Some((start, variant.len()));
                         }
                     }
+                };
+                consider(&reading);
+                for person in &people {
+                    consider(person);
                 }
-            }
-            let Some((start, length)) = found else {
-                continue;
-            };
-            let mut offset = 0;
-            for segment in segments.iter_mut() {
-                let end = offset + segment.len();
-                if end > start && offset < start + length {
-                    let from = start.saturating_sub(offset);
-                    let to = (start + length).min(end) - offset;
-                    let replacement = if offset <= start { &preferred } else { "" };
-                    segment.replace_range(from..to, replacement);
+                if let Some((family, given)) = parts {
+                    let names = self.lexicon.lookup(given, "given");
+                    for surname in self.lexicon.lookup(family, "surname") {
+                        if joined.contains(surname) {
+                            consider(&format!("{surname}{given}"));
+                            for name in &names {
+                                consider(&format!("{surname}{name}"));
+                            }
+                        }
+                    }
+                    if joined.contains(family) {
+                        for name in names {
+                            consider(&format!("{family}{name}"));
+                        }
+                    }
                 }
-                offset = end;
+                let Some((start, length)) = found else {
+                    break;
+                };
+                let mut offset = 0;
+                for segment in segments.iter_mut() {
+                    let end = offset + segment.len();
+                    if end > start && offset < start + length {
+                        let from = start.saturating_sub(offset);
+                        let to = (start + length).min(end) - offset;
+                        let replacement = if offset <= start { &preferred } else { "" };
+                        segment.replace_range(from..to, replacement);
+                    }
+                    offset = end;
+                }
+                segments.retain(|segment| !segment.is_empty());
             }
-            segments.retain(|segment| !segment.is_empty());
         }
     }
 
@@ -208,7 +226,8 @@ impl EngineCore {
         live_session: Option<(u64, u64)>,
     ) -> Vec<ClauseState> {
         let literal = romaji_to_hiragana(raw);
-        let hira = crate::romaji::correct_endings(&literal);
+        let correction = self.input_correction(raw, &literal);
+        let hira = correction.kana.clone();
         let kata = hiragana_to_katakana(&hira);
 
         // 0. Local-only private snippets (0ms, NEVER sent over the network to any LLM!)
@@ -239,12 +258,7 @@ impl EngineCore {
             clause.fetched_alts = true;
             return vec![clause];
         }
-        let corrected_raw = if literal != hira {
-            crate::romaji::correct_raw_endings(raw)
-        } else {
-            raw.to_owned()
-        };
-        let (body, _) = split_punctuation(&corrected_raw);
+        let (body, _) = split_punctuation(&correction.raw);
         let (reading, suffix) = split_punctuation(&hira);
         if body.is_empty() {
             let mut clause = ClauseState::new(Candidate {
@@ -407,7 +421,7 @@ impl EngineCore {
         self.restore_names_in_clauses(raw, &mut segments);
         if literal != hira {
             for segment in &mut segments {
-                *segment = crate::romaji::correct_endings(segment);
+                *segment = correction.apply(segment);
             }
         }
         if let Some(fallback) = learned_fallback {
@@ -470,7 +484,7 @@ impl EngineCore {
         for text in exact_learned {
             let text = self.restore_names(raw, &text);
             let text = if literal != hira {
-                crate::romaji::correct_endings(&text)
+                correction.apply(&text)
             } else {
                 text
             };
@@ -485,7 +499,7 @@ impl EngineCore {
         }
         if let Some((text, _)) = zenz_res {
             let text = if literal != hira {
-                crate::romaji::correct_endings(&text)
+                correction.apply(&text)
             } else {
                 text
             };
