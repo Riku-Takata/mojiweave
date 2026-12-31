@@ -742,9 +742,7 @@ impl EngineCore {
                 let st = map.entry(session_id).or_default();
                 st.left_context = context.left_context.clone();
                 st.last_context = context.clone();
-                if context.caret_rect.is_some() {
-                    st.caret_rect = context.caret_rect;
-                }
+                st.caret_rect = context.caret_rect;
                 st.converting = true;
                 st.clauses = clauses;
                 st.active_clause = 0;
@@ -2019,6 +2017,20 @@ mod tests {
             core.handle(EngineRequest::UndoLastCommit { session_id: 1 }),
             EngineResponse::PassThrough
         ));
+    }
+
+    #[test]
+    fn initial_conversion_clears_missing_caret() {
+        let (_dir, core, _server) = offline_core();
+        send_str(&core, 1, "ka");
+        core.sessions.lock().unwrap().get_mut(&1).unwrap().caret_rect = Some(CaretRect {
+            left: -800,
+            top: 100,
+            right: -799,
+            bottom: 120,
+        });
+        send_vk(&core, 1, VK_SPACE);
+        assert!(core.sessions.lock().unwrap()[&1].caret_rect.is_none());
     }
 
     #[test]
