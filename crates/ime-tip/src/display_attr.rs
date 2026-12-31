@@ -67,6 +67,20 @@ impl DisplayAttributeInfo {
     }
 }
 
+#[test]
+fn composition_underlines_distinguish_input_and_active_clause() {
+    let input = DisplayAttributeInfo::input();
+    let target = DisplayAttributeInfo::target_converted();
+    assert_eq!(input.guid, GUID_ATTR_INPUT);
+    assert_eq!(target.guid, GUID_ATTR_TARGET_CONVERTED);
+    assert_eq!(input.attr.bAttr, TF_ATTR_INPUT);
+    assert_eq!(target.attr.bAttr, TF_ATTR_TARGET_CONVERTED);
+    assert_eq!(input.attr.lsStyle, TF_LS_DOT);
+    assert_eq!(target.attr.lsStyle, TF_LS_SOLID);
+    assert!(!input.attr.fBoldLine.as_bool());
+    assert!(target.attr.fBoldLine.as_bool());
+}
+
 impl ITfDisplayAttributeInfo_Impl for DisplayAttributeInfo_Impl {
     fn GetGUID(&self) -> Result<GUID> {
         Ok(self.guid)
