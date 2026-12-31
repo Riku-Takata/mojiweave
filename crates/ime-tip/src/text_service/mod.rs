@@ -1,32 +1,28 @@
+mod host;
+mod keyboard;
+mod modes;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
 
 use protocol::{CaretRect, ContextSnapshot, EngineRequest, EngineResponse};
-use windows::core::{implement, Interface, IUnknown, Result, GUID, VARIANT};
-use windows::Win32::Foundation::{BOOL, E_INVALIDARG, FALSE, HMODULE, LPARAM, MAX_PATH, TRUE, WPARAM};
+use windows::core::{implement, Interface, IUnknown, Result, GUID};
+use windows::Win32::Foundation::{BOOL, E_INVALIDARG, FALSE, LPARAM, TRUE, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardState, ToUnicode, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
-    VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN,
+    VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::TextServices::{
-    ITfCompartment, ITfCompartmentMgr, ITfCompartmentEventSink, ITfCompartmentEventSink_Impl,
-    ITfDocumentMgr, ITfSource, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
-    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
-    GUID_COMPARTMENT_KEYBOARD_INPUTMODE_SENTENCE, TF_CONVERSIONMODE_NATIVE,
-    TF_CONVERSIONMODE_FULLSHAPE, TF_CONVERSIONMODE_ROMAN, TF_SENTENCEMODE_PHRASEPREDICT,
-    CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfComposition,
-    ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfDisplayAttributeInfo,
-    ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfEditSession, ITfKeyEventSink,
-    ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl,
-    ITfTextInputProcessor_Impl, ITfThreadMgr, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE,
+    CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfCompartmentEventSink,
+    ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
+    ITfDisplayAttributeInfo, ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl,
+    ITfEditSession, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource,
+    ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl,
+    ITfThreadMgr, ITfThreadMgrEventSink, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE,
     TF_ES_SYNC,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
 
 use crate::display_attr::{DisplayAttributeInfo, EnumDisplayAttributeInfo};
 use crate::edit_session::{CompositionEditSession, EditAction, ReadContextEditSession};
@@ -34,81 +30,11 @@ use crate::guid::{GUID_ATTR_INPUT, GUID_ATTR_TARGET_CONVERTED};
 use crate::ipc::PipeClient;
 use crate::{dll_add_ref, dll_release};
 
-static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
-static CURRENT_EXE_NAME: OnceLock<String> = OnceLock::new();
-static IS_PASSTHROUGH_HOST: OnceLock<bool> = OnceLock::new();
-
-fn current_exe_name() -> &'static str {
-    CURRENT_EXE_NAME
-        .get_or_init(|| {
-            let mut buf = [0u16; MAX_PATH as usize];
-            let len = unsafe { GetModuleFileNameW(HMODULE::default(), &mut buf) } as usize;
-            if len == 0 {
-                return String::new();
-            }
-            let full = String::from_utf16_lossy(&buf[..len]);
-            full.rsplit(['\\', '/']).next().unwrap_or("").to_string()
-        })
-        .as_str()
-}
-
-fn is_passthrough_host() -> bool {
-    *IS_PASSTHROUGH_HOST.get_or_init(|| {
-        let exe = current_exe_name().to_ascii_lowercase();
-        matches!(
-            exe.as_str(),
-            "mstsc.exe"
-                | "msrdc.exe"
-                | "windowsapp.exe"
-                | "vmconnect.exe"
-                | "vmware.exe"
-                | "vmware-vmx.exe"
-                | "virtualboxvm.exe"
-                | "parsec.exe"
-                | "rustdesk.exe"
-                | "anydesk.exe"
-                | "moonlight.exe"
-                | "vncviewer.exe"
-        )
-    })
-}
-
-fn foreground_window_title() -> Option<String> {
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.0.is_null() {
-        return None;
-    }
-    let mut buf = [0u16; 256];
-    let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
-    if len == 0 {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&buf[..len]))
-}
-
-fn is_passthrough_window_title() -> bool {
-    let Some(title) = foreground_window_title() else {
-        return false;
-    };
-    let lower = title.to_ascii_lowercase();
-    title.contains("リモート デスクトップ")
-        || title.contains("リモートデスクトップ")
-        || lower.contains("remote desktop")
-        || lower.contains("novnc")
-}
-
-fn alloc_session_id() -> u64 {
-    let pid = std::process::id() as u64;
-    let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-    (pid << 32) | (seq & 0xFFFF_FFFF)
-}
-
-const DEFAULT_CONVERSION: u32 =
-    TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_FULLSHAPE | TF_CONVERSIONMODE_ROMAN;
-
-fn input_enabled(open: i32, conversion: i32) -> bool {
-    open == 1 && conversion as u32 & TF_CONVERSIONMODE_NATIVE != 0
-}
+use self::host::{
+    alloc_session_id, current_exe_name, foreground_window_title, is_passthrough_host,
+    is_passthrough_window_title,
+};
+use self::keyboard::{is_key_down, vkey_to_char};
 
 struct State {
     enabled: bool,
@@ -168,45 +94,15 @@ impl TextService {
         }
     }
 
-    fn is_key_down(vk: i32) -> bool {
-        unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
-    }
-
-    /// Translates virtual key + scancode using the active Windows keyboard layout (full JIS 106/109
-    /// & US 101 support for all letters, digits, brackets `「」()`, `!`, `?`, `@`, `+`, `=`, etc.).
-    fn vkey_to_char(vkey: u16, lparam: LPARAM) -> Option<char> {
-        let mut key_state = [0u8; 256];
-        unsafe {
-            if GetKeyboardState(&mut key_state).is_err() {
-                return None;
-            }
-        }
-        // Clear Ctrl/Alt bits in our snapshot just in case; callers already filter shortcuts
-        key_state[VK_CONTROL.0 as usize] = 0;
-        key_state[VK_MENU.0 as usize] = 0;
-
-        let scancode = ((lparam.0 >> 16) & 0xFF) as u32;
-        let mut buf = [0u16; 4];
-        let count = unsafe { ToUnicode(vkey as u32, scancode, Some(&key_state), &mut buf, 0x4) };
-        if count == 1 {
-            let ch = char::from_u32(buf[0] as u32)?;
-            // Printable ASCII characters excluding space (Space is handled separately)
-            if ch.is_ascii_graphic() {
-                return Some(ch);
-            }
-        }
-        None
-    }
-
     fn is_undo_shortcut(&self, vkey: u16) -> bool {
         !self.state.borrow().composing
             && self.state.borrow().has_undoable_commit
             && vkey == VK_BACK.0
-            && Self::is_key_down(VK_CONTROL.0 as i32)
-            && !Self::is_key_down(VK_MENU.0 as i32)
-            && !Self::is_key_down(VK_SHIFT.0 as i32)
-            && !Self::is_key_down(VK_LWIN.0 as i32)
-            && !Self::is_key_down(VK_RWIN.0 as i32)
+            && is_key_down(VK_CONTROL.0 as i32)
+            && !is_key_down(VK_MENU.0 as i32)
+            && !is_key_down(VK_SHIFT.0 as i32)
+            && !is_key_down(VK_LWIN.0 as i32)
+            && !is_key_down(VK_RWIN.0 as i32)
     }
 
     fn should_consume_key(&self, vkey: u16, lparam: LPARAM) -> bool {
@@ -222,18 +118,18 @@ impl TextService {
             return true;
         }
 
-        if Self::is_key_down(VK_CONTROL.0 as i32)
-            || Self::is_key_down(VK_MENU.0 as i32)
-            || Self::is_key_down(VK_LWIN.0 as i32)
-            || Self::is_key_down(VK_RWIN.0 as i32)
+        if is_key_down(VK_CONTROL.0 as i32)
+            || is_key_down(VK_MENU.0 as i32)
+            || is_key_down(VK_LWIN.0 as i32)
+            || is_key_down(VK_RWIN.0 as i32)
         {
             return false;
         }
 
-        let shift = Self::is_key_down(VK_SHIFT.0 as i32);
+        let shift = is_key_down(VK_SHIFT.0 as i32);
         let composing = self.state.borrow().composing;
 
-        if Self::vkey_to_char(vkey, lparam).is_some() {
+        if vkey_to_char(vkey, lparam).is_some() {
             return true;
         }
 
@@ -299,10 +195,10 @@ impl TextService {
             return Ok(FALSE);
         }
 
-        let shift = TextService::is_key_down(VK_SHIFT.0 as i32);
-        let ctrl = TextService::is_key_down(VK_CONTROL.0 as i32);
-        let alt = TextService::is_key_down(VK_MENU.0 as i32);
-        let ch = TextService::vkey_to_char(vkey, lparam);
+        let shift = is_key_down(VK_SHIFT.0 as i32);
+        let ctrl = is_key_down(VK_CONTROL.0 as i32);
+        let alt = is_key_down(VK_MENU.0 as i32);
+        let ch = vkey_to_char(vkey, lparam);
 
         let (left_context, caret_rect, window_title) = if vkey == VK_SPACE.0 || vkey == VK_TAB.0 {
             let (lc, cr) = self.read_context_snapshot(context);
@@ -453,8 +349,13 @@ impl TextService {
             (st.client_id, st.active_edits.clone())
         };
         let session: ITfEditSession = CompositionEditSession::new(
-            active, context.clone(), self.composition.clone(), sink, action,
-        ).into();
+            active,
+            context.clone(),
+            self.composition.clone(),
+            sink,
+            action,
+        )
+        .into();
         let _hr = unsafe {
             context.RequestEditSession(client_id, &session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE)?
         };
@@ -558,129 +459,6 @@ impl Drop for TextService {
     }
 }
 
-impl TextService_Impl {
-    fn subscribe(&self, source: ITfSource, iid: &GUID) -> Result<()> {
-        let sink: IUnknown = unsafe { self.cast()? };
-        let cookie = unsafe { source.AdviseSink(iid, &sink)? };
-        self.state.borrow_mut().subscriptions.push((source, cookie));
-        Ok(())
-    }
-
-    fn initialize_modes(&self, tm: &ITfThreadMgr, tid: u32) -> Result<()> {
-        let mgr: ITfCompartmentMgr = tm.cast()?;
-        let open = unsafe { mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)? };
-        let conversion = unsafe { mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)? };
-        let sentence = unsafe { mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_SENTENCE)? };
-        unsafe {
-            conversion.SetValue(tid, &VARIANT::from(DEFAULT_CONVERSION as i32))?;
-            sentence.SetValue(tid, &VARIANT::from(TF_SENTENCEMODE_PHRASEPREDICT as i32))?;
-            open.SetValue(tid, &VARIANT::from(1i32))?;
-        }
-        for compartment in [open, conversion] {
-            self.subscribe(compartment.cast()?, &ITfCompartmentEventSink::IID)?;
-        }
-        self.subscribe(tm.cast()?, &ITfThreadMgrEventSink::IID)?;
-        self.refresh_modes()
-    }
-
-    fn refresh_modes(&self) -> Result<()> {
-        let Some(tm) = self.state.borrow().thread_mgr.clone() else {
-            return Ok(());
-        };
-        let mgr: ITfCompartmentMgr = tm.cast()?;
-        let read = |guid: &GUID| -> Result<i32> {
-            let compartment: ITfCompartment = unsafe { mgr.GetCompartment(guid)? };
-            i32::try_from(&unsafe { compartment.GetValue()? })
-        };
-        self.set_enabled(input_enabled(
-            read(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)?,
-            read(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)?,
-        ))
-    }
-
-    fn set_enabled(&self, enabled: bool) -> Result<()> {
-        let was_enabled = std::mem::replace(&mut self.state.borrow_mut().enabled, enabled);
-        if was_enabled && !enabled {
-            self.reset_input()?;
-        }
-        Ok(())
-    }
-
-    fn reset_input(&self) -> Result<()> {
-        let client_id = {
-            let mut st = self.state.borrow_mut();
-            st.active_edits.set(false);
-            st.active_edits = Rc::new(Cell::new(true));
-            st.consumed_keys.clear();
-            st.composing = false;
-            st.has_undoable_commit = false;
-            st.fallback_buffer.clear();
-            let session_id = st.session_id;
-            let _ = st.pipe.send(&EngineRequest::Reset { session_id });
-            st.client_id
-        };
-        // Keep cancellation separate from any new composition started before the edit runs.
-        let old = self.composition.borrow_mut().take();
-        if let Some(comp) = old {
-            let context = unsafe { comp.GetRange()?.GetContext()? };
-            let session: ITfEditSession = CompositionEditSession::new(
-                Rc::new(Cell::new(true)), context.clone(), Rc::new(RefCell::new(Some(comp))),
-                unsafe { self.cast()? }, EditAction::Cancel,
-            ).into();
-            unsafe {
-                context.RequestEditSession(client_id, &session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE)?.ok()?;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl ITfCompartmentEventSink_Impl for TextService_Impl {
-    fn OnChange(&self, _: *const GUID) -> Result<()> {
-        self.refresh_modes()
-    }
-}
-
-impl ITfThreadMgrEventSink_Impl for TextService_Impl {
-    fn OnInitDocumentMgr(&self, _: Option<&ITfDocumentMgr>) -> Result<()> {
-        Ok(())
-    }
-
-    fn OnUninitDocumentMgr(&self, _: Option<&ITfDocumentMgr>) -> Result<()> {
-        Ok(())
-    }
-
-    fn OnSetFocus(&self, current: Option<&ITfDocumentMgr>, previous: Option<&ITfDocumentMgr>) -> Result<()> {
-        if current != previous {
-            self.reset_input()?;
-        }
-        self.refresh_modes()
-    }
-
-    fn OnPushContext(&self, context: Option<&ITfContext>) -> Result<()> {
-        let tm = self.state.borrow().thread_mgr.clone();
-        if let (Some(tm), Some(context)) = (tm, context) {
-            if let (Ok(focus), Ok(owner)) = (unsafe { tm.GetFocus() }, unsafe { context.GetDocumentMgr() }) {
-                if focus != owner {
-                    return Ok(());
-                }
-                self.reset_input()?;
-            }
-        }
-        Ok(())
-    }
-
-    fn OnPopContext(&self, context: Option<&ITfContext>) -> Result<()> {
-        // A popped context may already be detached from its document manager.
-        if let Some(context) = context {
-            if unsafe { context.GetDocumentMgr() }.is_err() {
-                return self.reset_input();
-            }
-        }
-        self.OnPushContext(context)
-    }
-}
-
 impl ITfTextInputProcessor_Impl for TextService_Impl {
     fn Activate(&self, ptim: Option<&ITfThreadMgr>, tid: u32) -> Result<()> {
         let Some(thread_mgr) = ptim else {
@@ -688,16 +466,15 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         };
 
         // Register display attribute GUID atoms (best-effort)
-        let (input_atom, target_atom) =
-            if let Ok(cat_mgr) =
-                unsafe { CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER) }
-            {
-                let a1 = unsafe { cat_mgr.RegisterGUID(&GUID_ATTR_INPUT) }.unwrap_or(0);
-                let a2 = unsafe { cat_mgr.RegisterGUID(&GUID_ATTR_TARGET_CONVERTED) }.unwrap_or(0);
-                (a1, a2)
-            } else {
-                (0, 0)
-            };
+        let (input_atom, target_atom) = if let Ok(cat_mgr) = unsafe {
+            CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)
+        } {
+            let a1 = unsafe { cat_mgr.RegisterGUID(&GUID_ATTR_INPUT) }.unwrap_or(0);
+            let a2 = unsafe { cat_mgr.RegisterGUID(&GUID_ATTR_TARGET_CONVERTED) }.unwrap_or(0);
+            (a1, a2)
+        } else {
+            (0, 0)
+        };
 
         {
             let mut st = self.state.borrow_mut();
@@ -712,7 +489,8 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
 
         let keystroke_mgr: ITfKeystrokeMgr = thread_mgr.cast()?;
         let sink: ITfKeyEventSink = unsafe { self.cast()? };
-        if let Err(err) = self.initialize_modes(thread_mgr, tid)
+        if let Err(err) = self
+            .initialize_modes(thread_mgr, tid)
             .and_then(|_| unsafe { keystroke_mgr.AdviseKeyEventSink(tid, &sink, true) })
         {
             let _ = self.Deactivate();
@@ -727,7 +505,11 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             let mut st = self.state.borrow_mut();
             st.pipe.disconnect();
             st.enabled = false;
-            (st.thread_mgr.take(), st.client_id, std::mem::take(&mut st.subscriptions))
+            (
+                st.thread_mgr.take(),
+                st.client_id,
+                std::mem::take(&mut st.subscriptions),
+            )
         };
         for (source, cookie) in subscriptions {
             let _ = unsafe { source.UnadviseSink(cookie) };
@@ -877,7 +659,9 @@ impl ITfCompositionSink_Impl for TextService_Impl {
 
 #[cfg(test)]
 mod tests {
+    use super::modes::{input_enabled, DEFAULT_CONVERSION};
     use super::*;
+    use windows::Win32::UI::TextServices::{TF_CONVERSIONMODE_NATIVE, TF_CONVERSIONMODE_ROMAN};
     use windows_core::AsImpl;
 
     #[test]
@@ -902,8 +686,14 @@ mod tests {
         assert!(!pending.get());
         let space = WPARAM(VK_SPACE.0 as usize);
         unsafe {
-            assert!(!service.OnTestKeyDown(None, space, LPARAM(0)).unwrap().as_bool());
-            assert!(!service.OnTestKeyUp(None, space, LPARAM(0)).unwrap().as_bool());
+            assert!(!service
+                .OnTestKeyDown(None, space, LPARAM(0))
+                .unwrap()
+                .as_bool());
+            assert!(!service
+                .OnTestKeyUp(None, space, LPARAM(0))
+                .unwrap()
+                .as_bool());
             assert!(!service.OnKeyUp(None, space, LPARAM(0)).unwrap().as_bool());
         }
         implementation.set_enabled(true).unwrap();

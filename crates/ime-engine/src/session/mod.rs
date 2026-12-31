@@ -7,7 +7,6 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Instant;
 
 use protocol::{CandidateKind, ContextSnapshot, EngineRequest, EngineResponse};
 
