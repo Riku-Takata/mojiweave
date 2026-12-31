@@ -777,6 +777,26 @@ fn legacy_profile_and_context_are_filtered_before_http_and_storage() {
 }
 
 #[test]
+fn learned_name_wins_over_prefetch_only_for_the_complete_reading() {
+    let (_dir, mut core, _server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data(
+        "はな\tgiven\t華\t花\nやまだ\tsurname\t山田\n".into(),
+    ));
+    core.live_convert_enabled = true;
+    let ctx = ContextSnapshot::default();
+    core.profiler.record_commit(1, "yamadahana", "山田花");
+    core.conversion_cache.lock().unwrap().insert(
+        EngineCore::cache_key(&ctx, "yamadahana"),
+        (vec!["山田華".into()], vec![]),
+    );
+    assert_eq!(core.render_live_display(1, "yamadahana", 1, &ctx), "山田花");
+    assert_eq!(core.render_live_display(1, "yamadaha", 1, &ctx), "やまだは");
+    core.profiler.record_commit(1, "yamadahana", "山田華");
+    core.profiler.record_commit(1, "yamadahana", "山田華");
+    assert_eq!(core.render_live_display(1, "yamadahana", 1, &ctx), "山田華");
+}
+
+#[test]
 fn tab_splits_unlisted_names_and_learns_the_full_selection() {
     let (_dir, mut core, server) = offline_core();
     core.lexicon = Arc::new(Lexicon::from_data(
@@ -966,7 +986,8 @@ fn multi_clause_navigation_and_commit_keep_utf16_offsets() {
 fn multi_clause_alternatives_include_lexicon_homophones_and_pass_reading() {
     let (_dir, mut core, server) = offline_core();
     core.lexicon = Arc::new(Lexicon::from_data(
-        "かんじ\tword\t完治\t幹事\t感じ\t漢字\n".into(),
+        format!("かんじ\tkanji\t{}\nかんじ\tword\t完治\t幹事\t感じ\t漢字\n",
+            (0..25).map(|n| format!("候補{n}")).collect::<Vec<_>>().join("\t")),
     ));
     let worker = std::thread::spawn(move || {
         let mut first = server.recv().unwrap();
@@ -1001,6 +1022,7 @@ fn multi_clause_alternatives_include_lexicon_homophones_and_pass_reading() {
     assert!(texts.contains(&"漢字の"), "missing 漢字の in {texts:?}");
     assert!(texts.contains(&"幹事の"), "missing 幹事の in {texts:?}");
 
+    assert!(texts.contains(&"候補24の"));
     let alt_req_body = worker.join().unwrap();
     assert!(
         alt_req_body.contains(r#"reading=\"かんじ\""#),

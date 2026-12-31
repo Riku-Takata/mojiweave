@@ -2,7 +2,6 @@ use std::time::Instant;
 
 use protocol::{Candidate, CandidateKind, ContextSnapshot};
 
-use crate::candidate_ui::MAX_VISIBLE_ROWS;
 use crate::emoji::lookup_emoji_and_kaomoji;
 use crate::lexicon::Lexicon;
 use crate::romaji::{
@@ -402,8 +401,11 @@ impl EngineCore {
         if let Some((text, _)) = zenz_res {
             clause.push_unique(text, CandidateKind::Kanji);
         }
-        for text in self.lexicon.lookup(&hira, "word") {
-            clause.push_unique(text.into(), CandidateKind::Kanji);
+        for text in self.lexicon.lookup(reading, "word") {
+            clause.push_unique(restore_punctuation(text, suffix), CandidateKind::Kanji);
+        }
+        for text in self.lexicon.lookup(reading, "kanji") {
+            clause.push_unique(restore_punctuation(text, suffix), CandidateKind::Kanji);
         }
         let preview = smart_live_preview(raw);
         if clause.candidates.is_empty() && self.live_convert_enabled {
@@ -439,13 +441,12 @@ impl EngineCore {
                 .lexicon
                 .lookup(&hira, kind)
                 .into_iter()
-                .take(MAX_VISIBLE_ROWS)
             {
                 clause.push_unique(text.into(), CandidateKind::Kanji);
             }
         }
         if let Some((surnames, given)) = split {
-            for name in given.into_iter().take(6 * MAX_VISIBLE_ROWS) {
+            for name in given {
                 clause.push_unique(format!("{}{name}", surnames[0]), CandidateKind::Kanji);
             }
         }
@@ -499,7 +500,6 @@ impl EngineCore {
         let dictionary = lex_match
             .into_iter()
             .flat_map(|(_, list)| list)
-            .take(3 * MAX_VISIBLE_ROWS)
             .map(|alt| restore_punctuation(&alt, suffix))
             .collect();
         super::state::Alternatives {

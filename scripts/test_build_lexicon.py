@@ -6,6 +6,15 @@ from build_lexicon import build
 
 
 class LexiconTest(unittest.TestCase):
+    def test_kanji_readings(self):
+        kanji = io.StringIO("""<kanjidic2><character><literal>書</literal><misc><grade>2</grade></misc>
+        <reading_meaning><rmgroup><reading r_type="ja_on">ショ</reading>
+        <reading r_type="ja_kun">か.く</reading></rmgroup></reading_meaning>
+        </character></kanjidic2>""")
+        out = io.StringIO()
+        build(io.StringIO("<words/>"), io.StringIO("<names/>"), out, kanji)
+        self.assertEqual(out.getvalue().splitlines(), ["かく\tkanji\t書く", "しょ\tkanji\t書"])
+
     def test_restricted_readings_priorities_and_name_types(self):
         words = io.StringIO("""<JMdict>
             <entry><k_ele><keb>合う</keb></k_ele><k_ele><keb>会う</keb><ke_pri>ichi1</ke_pri></k_ele>

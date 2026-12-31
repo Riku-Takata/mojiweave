@@ -64,6 +64,25 @@ impl Lexicon {
         None
     }
 
+    pub fn matches_name(&self, reading: &str, text: &str) -> bool {
+        self.lookup(reading, "person").contains(&text)
+            || self.split_name(reading).is_some_and(|(surnames, given)| {
+                surnames.iter().any(|s| {
+                    text.strip_prefix(s)
+                        .is_some_and(|rest| given.contains(&rest))
+                })
+            })
+    }
+
+    fn spellings(&self, reading: &str, kind: &str) -> Vec<&str> {
+        let mut hits = self.lookup(reading, kind);
+        if matches!(kind, "word" | "kanji") {
+            let other = if kind == "word" { "kanji" } else { "word" };
+            hits.extend(self.lookup(reading, other));
+        }
+        hits
+    }
+
     /// Infers the reading of `target` (or its stem before trailing hiragana particles)
     /// from `full_kana` and returns `(stem_reading, clause_alternatives)` from the local lexicon.
     pub fn clause_alternatives(
@@ -125,8 +144,8 @@ impl Lexicon {
         for (prefix, core, suffix) in splits {
             if core.chars().all(is_kana) {
                 if full_kana.contains(core) {
-                    for kind in ["word", "person", "surname", "given"] {
-                        let hits = self.lookup(core, kind);
+                    for kind in ["word", "kanji", "person", "surname", "given"] {
+                        let hits = self.spellings(core, kind);
                         if !hits.is_empty() {
                             let alts = hits
                                 .into_iter()
@@ -141,7 +160,7 @@ impl Lexicon {
 
             let found = self.find_reading_in_kana(core, suffix, full_kana, &kana_bounds);
             if let Some((reading, kind)) = found {
-                let hits = self.lookup(&reading, kind);
+                let hits = self.spellings(&reading, kind);
                 if !hits.is_empty() {
                     let alts = hits
                         .into_iter()
@@ -166,7 +185,7 @@ impl Lexicon {
         let min_len = if core.chars().count() == 1 { 1 } else { 2 };
         let max_len = 12usize.min(total_chars);
 
-        for kind in ["word", "person", "surname", "given"] {
+        for kind in ["word", "kanji", "person", "surname", "given"] {
             // 1. Prefer substrings directly preceding `suffix` in `full_kana`
             if !suffix.is_empty() {
                 for (suffix_byte, _) in full_kana.match_indices(suffix) {
