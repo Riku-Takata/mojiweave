@@ -1540,23 +1540,31 @@ impl EngineCore {
         for text in self.lexicon.lookup(&hira, "word") {
             clause.push_unique(text.into(), CandidateKind::Kanji);
         }
+        let preview = smart_live_preview(raw);
         if clause.candidates.is_empty() && self.live_convert_enabled {
             if let Some((session_id, generation)) = live_session {
                 let live = self.render_live_display(session_id, raw, generation, context);
-                if live != smart_live_preview(raw) && live != hira && live != kata && live != raw {
+                if live != preview && live != hira && live != kata && live != raw {
                     clause.push_unique(live, CandidateKind::AiBest);
                 }
             }
         }
+        let preserve_preview = preview != hira && hira.chars().any(|c| c.is_ascii_alphabetic());
         if clause.candidates.is_empty() {
             crate::diagnostics::conversion("kana_fallback");
-            clause.push_unique(hira.clone(), CandidateKind::Hiragana);
+            if !preserve_preview {
+                clause.push_unique(hira.clone(), CandidateKind::Hiragana);
+            }
         }
         for em in lookup_emoji_and_kaomoji(&hira, 21) {
             clause.push_unique(em, CandidateKind::Kanji);
         }
-        clause.push_unique(hira.clone(), CandidateKind::Hiragana);
-        clause.push_unique(kata, CandidateKind::Katakana);
+        if preserve_preview {
+            clause.push_unique(preview, CandidateKind::RawAscii);
+        } else {
+            clause.push_unique(hira.clone(), CandidateKind::Hiragana);
+            clause.push_unique(kata, CandidateKind::Katakana);
+        }
         clause.push_unique(raw.to_string(), CandidateKind::RawAscii);
 
         // Preserve quick keys for common words. Avoid a Cartesian product of
@@ -1701,6 +1709,31 @@ mod tests {
         assert_eq!(display(response), converted);
         assert!(server.try_recv().unwrap().is_some());
         assert!(server.try_recv().unwrap().is_some());
+    }
+
+    #[test]
+    fn english_fallback_preserves_preview_without_partial_kana() {
+        let (_dir, core, _server) = offline_core();
+        let context = ContextSnapshot::default();
+        for (raw, expected) in [
+            ("Classno", "Classの"),
+            ("creative", "creative"),
+            ("Slackde", "Slackで"),
+            ("Discordde", "Discordで"),
+            ("PCno", "PCの"),
+        ] {
+            core.conversion_cache
+                .lock()
+                .unwrap()
+                .insert(EngineCore::cache_key(&context, raw), (vec![], vec![]));
+            let clauses = core.build_initial_clauses(&context, raw, false, None);
+            let candidates = &clauses[0].candidates;
+            assert_eq!(candidates[0].text, expected, "{raw}");
+            assert!(candidates.iter().any(|c| c.text == raw));
+            let hira = romaji_to_hiragana(raw);
+            let kata = hiragana_to_katakana(&hira);
+            assert!(candidates.iter().all(|c| c.text != hira && c.text != kata));
+        }
     }
 
     #[test]
