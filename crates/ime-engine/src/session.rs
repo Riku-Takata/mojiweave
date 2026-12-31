@@ -112,6 +112,8 @@ struct SessionState {
     clauses: Vec<ClauseState>,
     active_clause: usize,
     live_gen: u64,
+    /// Exact pre-conversion text most recently displayed to the user (WYSIWYG Enter commit).
+    last_displayed: String,
     /// Most recent commit `(raw_buffer, committed_text)` for `Ctrl+Backspace` undo.
     last_commit: Option<(String, String)>,
 }
@@ -413,36 +415,41 @@ impl EngineCore {
         let Some(last) = kana.chars().last() else {
             return false;
         };
-        if matches!(
-            last,
-            '!' | '?'
-                | '！'
-                | '？'
-                | '。'
-                | '、'
-                | 'は'
-                | 'が'
-                | 'を'
-                | 'に'
-                | 'で'
-                | 'の'
-                | 'と'
-                | 'も'
-                | 'へ'
-        ) {
+        if matches!(last, '!' | '?' | '！' | '？' | '。' | '、')
+            || kana.ends_with("です")
+            || kana.ends_with("ます")
+            || kana.ends_with("した")
+        {
             return true;
         }
-        kana.ends_with("です") || kana.ends_with("ます") || kana.ends_with("した")
+        // Require at least 4 kana before triggering on single-char particles so short
+        // mid-word prefixes like "たの"(tanoshii), "とも"(tomodachi), or "なが"(nagai)
+        // do not fire live conversion mid-word and conflict with rapid typing.
+        kana.chars().count() >= 4
+            && matches!(
+                last,
+                'は' | 'が' | 'を' | 'に' | 'で' | 'の' | 'と' | 'も' | 'へ'
+            )
     }
 
     fn is_complete_live_result(kana: &str, converted: &str) -> bool {
         let length = kana.chars().count();
-        if converted.is_empty() || (length >= 6 && converted.chars().count() * 3 < length) {
+        let conv_len = converted.chars().count();
+        if converted.is_empty() || (length >= 6 && conv_len * 3 < length) {
+            return false;
+        }
+        // Reject ahead-of-caret AI over-prediction / hallucinated suffixes that would
+        // conflict with the user's ongoing typing.
+        if conv_len > length + 1 {
             return false;
         }
         let (_, suffix) = split_punctuation(kana);
         if !suffix.is_empty() {
             return split_punctuation(converted).1 == suffix;
+        }
+        // Reject invented sentence-ending punctuation that the user has not typed.
+        if !split_punctuation(converted).1.is_empty() {
+            return false;
         }
         // A prediction past the typed boundary would overlap the next keystrokes.
         if Self::is_safe_live_boundary(kana) {
@@ -634,11 +641,13 @@ impl EngineCore {
                     st.clauses.clear();
                     st.active_clause = 0;
                     st.live_gen = st.live_gen.wrapping_add(1);
+                    let restore_display = smart_live_preview(&raw);
+                    st.last_displayed = restore_display.clone();
                     self.clear_live_cache(session_id);
                     self.ui.hide();
                     return EngineResponse::UndoCommit {
                         delete_utf16_len: committed.encode_utf16().count(),
-                        restore_display: smart_live_preview(&raw),
+                        restore_display,
                     };
                 }
                 EngineResponse::PassThrough
@@ -1088,9 +1097,11 @@ impl EngineCore {
                     st.converting = false;
                     st.clauses.clear();
                     st.active_clause = 0;
+                    let display = smart_live_preview(&st.raw_buffer);
+                    st.last_displayed = display.clone();
                     self.ui.hide();
                     return EngineResponse::UpdateComposition {
-                        display_text: smart_live_preview(&st.raw_buffer),
+                        display_text: display,
                         candidates: vec![],
                         selected_index: 0,
                         clause_header: None,
@@ -1102,9 +1113,11 @@ impl EngineCore {
                     st.converting = false;
                     st.clauses.clear();
                     st.active_clause = 0;
+                    let display = smart_live_preview(&st.raw_buffer);
+                    st.last_displayed = display.clone();
                     self.ui.hide();
                     return EngineResponse::UpdateComposition {
-                        display_text: smart_live_preview(&st.raw_buffer),
+                        display_text: display,
                         candidates: vec![],
                         selected_index: 0,
                         clause_header: None,
@@ -1124,6 +1137,7 @@ impl EngineCore {
                             raw_buffer: next_raw,
                             caret_rect: st.caret_rect,
                             live_gen: next_gen,
+                            last_displayed: next_display.clone(),
                             ..SessionState::default()
                         };
                         self.clear_live_cache(session_id);
@@ -1153,6 +1167,7 @@ impl EngineCore {
                 };
             } else {
                 st.raw_buffer.push(' ');
+                st.last_displayed = st.raw_buffer.clone();
                 return EngineResponse::UpdateComposition {
                     display_text: st.raw_buffer.clone(),
                     candidates: vec![],
@@ -1165,7 +1180,14 @@ impl EngineCore {
 
         if vkey == VK_RETURN && !st.raw_buffer.is_empty() {
             let raw = std::mem::take(&mut st.raw_buffer);
-            let committed = self.render_live_display(session_id, &raw, st.live_gen, &context);
+            let displayed = std::mem::take(&mut st.last_displayed);
+            // WYSIWYG: commit the exact pre-conversion string already shown on screen,
+            // never swapping it for a late background prefetch/live_zenz result on Enter.
+            let committed = if !displayed.is_empty() {
+                displayed
+            } else {
+                self.render_live_display(session_id, &raw, st.live_gen, &context)
+            };
             st.live_gen = st.live_gen.wrapping_add(1);
             st.last_commit = Some((raw.clone(), committed.clone()));
             self.clear_live_cache(session_id);
@@ -1176,6 +1198,7 @@ impl EngineCore {
         if vkey == VK_ESCAPE && !st.raw_buffer.is_empty() {
             self.profiler.record_cancel(session_id, &st.raw_buffer);
             st.raw_buffer.clear();
+            st.last_displayed.clear();
             st.live_gen = st.live_gen.wrapping_add(1);
             self.clear_live_cache(session_id);
             return EngineResponse::Cancel;
@@ -1184,12 +1207,14 @@ impl EngineCore {
         if vkey == VK_BACK && !st.raw_buffer.is_empty() {
             pop_one_display_unit(&mut st.raw_buffer);
             if st.raw_buffer.is_empty() {
+                st.last_displayed.clear();
                 st.live_gen = st.live_gen.wrapping_add(1);
                 self.clear_live_cache(session_id);
                 return EngineResponse::Cancel;
             }
             let display =
                 self.render_live_display(session_id, &st.raw_buffer, st.live_gen, &context);
+            st.last_displayed = display.clone();
             return EngineResponse::UpdateComposition {
                 display_text: display,
                 candidates: vec![],
@@ -1203,6 +1228,7 @@ impl EngineCore {
             st.raw_buffer.push(c);
             let display =
                 self.render_live_display(session_id, &st.raw_buffer, st.live_gen, &context);
+            st.last_displayed = display.clone();
             self.maybe_spawn_live_convert(session_id, &st.raw_buffer, st.live_gen, &context);
             self.schedule_speculative_prefetch(session_id, &st.raw_buffer, &context);
             return EngineResponse::UpdateComposition {
@@ -2671,6 +2697,49 @@ mod tests {
         EngineCore::normalize_model_result(&core.lexicon, "しこう", "", &mut res);
         assert_eq!(res.clauses, vec!["思考"]);
         assert_eq!(res.extra_candidates, vec!["施行", "試行", "思考"]);
+    }
+
+    #[test]
+    fn live_enter_commits_exact_displayed_text_ignoring_late_background_updates() {
+        let (_dir, mut core, _server) = offline_core();
+        core.live_convert_enabled = true;
+        let ctx = ContextSnapshot::default();
+        send_str(&core, 1, "kyouha");
+        // Simulate a late background prefetch/live_zenz arriving right before Enter.
+        core.conversion_cache.lock().unwrap().insert(
+            EngineCore::cache_key(&ctx, "kyouha"),
+            (vec!["驚破".into()], vec![]),
+        );
+        core.live_cache.lock().unwrap().insert(
+            1,
+            LiveCacheEntry {
+                raw_prefix: "kyouha".into(),
+                converted_prefix: "今日は".into(),
+                generation: 0,
+            },
+        );
+        // Enter must commit what was actually displayed ("きょうは"), not the unseen late update.
+        assert!(matches!(
+            send_vk(&core, 1, VK_RETURN),
+            EngineResponse::Commit { text } if text == "きょうは"
+        ));
+    }
+
+    #[test]
+    fn live_guards_reject_overprediction_and_short_midword_particles() {
+        // Ahead-of-caret suffix prediction and invented punctuation are rejected.
+        assert!(!EngineCore::is_complete_live_result(
+            "さきにかいぜんのいっすえをだしてお",
+            "先に改善のIssueを出しておいてください。"
+        ));
+        assert!(!EngineCore::is_complete_live_result("きょうは", "今日は。"));
+        // Normal kanji conversion is accepted.
+        assert!(EngineCore::is_complete_live_result("きょうは", "今日は"));
+        // Short 2-3 char mid-word prefixes ending in particle-like kana are not safe boundaries.
+        assert!(!EngineCore::is_safe_live_boundary("たの"));
+        assert!(!EngineCore::is_safe_live_boundary("とも"));
+        assert!(!EngineCore::is_safe_live_boundary("なが"));
+        assert!(EngineCore::is_safe_live_boundary("きょうは"));
     }
 
     #[test]
