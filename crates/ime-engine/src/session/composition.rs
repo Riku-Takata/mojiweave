@@ -1,0 +1,249 @@
+use super::state::{ClauseState, SessionState, FALLBACK_WAIT};
+use super::EngineCore;
+use crate::romaji::{
+    canonical_acronym, romaji_to_hiragana, smart_live_preview, starts_with_particle,
+};
+use protocol::{Candidate, CandidateKind, ContextSnapshot};
+use std::time::Instant;
+
+// Even the smaller model has a 256-token output ceiling. Leave room for
+// segmentation and alternatives and cut only after a complete kana.
+const WINDOW_KANA: usize = 72;
+
+#[derive(Clone, Debug)]
+pub(super) struct Prefix {
+    end: usize,
+    display: String,
+    converted: bool,
+}
+
+fn acronym(raw: &str) -> Option<String> {
+    if is_uppercase(raw) {
+        return Some(raw.to_owned());
+    }
+    canonical_acronym(raw).map(str::to_owned)
+}
+
+fn boundary(raw: &str) -> bool {
+    raw.ends_with(['.', ',', '?', '!'])
+}
+
+// Recognize lowercase abbreviations at explicit word boundaries. A reading
+// inside an ordinary word (e.g. the end of "hajime") must stay Japanese.
+fn leading_term(raw: &str) -> Option<(usize, String)> {
+    let upper = raw.bytes().take_while(u8::is_ascii_uppercase).count();
+    if upper >= 2 {
+        return Some((upper, raw[..upper].to_owned()));
+    }
+    for end in (3..=raw.len().min(12)).rev() {
+        let Some(word) = raw.get(..end) else { continue };
+        let tail = &raw[end..];
+        if tail.is_empty() || starts_with_particle(tail) || tail.starts_with(['.', ',', '?', '!']) {
+            if let Some(term) = canonical_acronym(word) {
+                return Some((end, term.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+impl SessionState {
+    fn tail_start(&self) -> usize {
+        self.prefixes.last().map_or(0, |prefix| prefix.end)
+    }
+
+    // Retain the exact text the user saw, never a prediction that arrived later.
+    // These pieces remain marked and can be reopened by deleting back into them.
+    pub(super) fn extend_composition(&mut self, ch: char) {
+        let start = self.tail_start();
+        let raw = &self.raw_buffer[start..];
+        let ending = ["desu", "masu", "shita"].iter().any(|s| raw.ends_with(s));
+        let punctuation = matches!(ch, '.' | ',' | '!' | '?');
+        if ((boundary(raw) || ending || raw.len() >= WINDOW_KANA) && ch.is_ascii_alphabetic()
+            || punctuation && !raw.is_empty())
+            && !raw.contains([' ', '/', '_', ':'])
+        {
+            let previous = self
+                .last_displayed
+                .get(self.prefixes.iter().map(|p| p.display.len()).sum::<usize>()..)
+                .unwrap_or_default();
+            let preview = smart_live_preview(raw);
+            let converted =
+                previous != preview && previous.chars().any(|c| ('一'..='龯').contains(&c));
+            let complete = raw.ends_with(['a', 'i', 'u', 'e', 'o'])
+                && preview.ends_with(|c: char| !c.is_ascii());
+            let limit =
+                raw.len() >= WINDOW_KANA && complete && preview.chars().count() >= WINDOW_KANA;
+            let stable = converted
+                && ending
+                && preview.chars().count() >= 12
+                && EngineCore::is_safe_live_boundary(&preview);
+            if !previous.is_empty()
+                && (boundary(raw) || limit || stable || (punctuation && converted))
+            {
+                self.live_gen = self.live_gen.wrapping_add(1);
+                self.prefixes.push(Prefix {
+                    end: self.raw_buffer.len(),
+                    display: previous.to_owned(),
+                    converted,
+                });
+            }
+        }
+        self.raw_buffer.push(ch);
+    }
+}
+
+impl EngineCore {
+    pub(super) fn render_composition(
+        &self,
+        st: &mut SessionState,
+        id: u64,
+        context: &ContextSnapshot,
+        prefetch: bool,
+    ) -> String {
+        let old_start = st.tail_start();
+        st.prefixes.retain(|part| part.end < st.raw_buffer.len());
+        let mut start = st.tail_start();
+        let raw = &st.raw_buffer[start..];
+        let private = self.snippets.private_values();
+        let local = private.contains_in(&st.raw_buffer)
+            || ((start > 0 || ch_is_uppercase_run(raw) || leading_term(raw).is_some())
+                && !self
+                    .snippets
+                    .lookup(&st.raw_buffer, &romaji_to_hiragana(&st.raw_buffer))
+                    .is_empty());
+        if local || st.raw_buffer.contains([' ', '/', '_', ':']) {
+            if old_start > 0 {
+                st.live_gen = st.live_gen.wrapping_add(1);
+            }
+            st.prefixes.clear();
+            return smart_live_preview(&st.raw_buffer);
+        }
+        // An uppercase run may start immediately after Japanese without punctuation.
+        if ch_is_uppercase_run(raw) {
+            let split = raw.trim_end_matches(|c: char| c.is_ascii_uppercase()).len();
+            if split > 0 {
+                let before = &raw[..split];
+                let display = self.render_live_display(id, before, st.live_gen, context);
+                st.prefixes.push(Prefix {
+                    end: start + split,
+                    converted: display != smart_live_preview(before),
+                    display,
+                });
+                start += split;
+            }
+        }
+        let raw = &st.raw_buffer[start..];
+        if let Some((len, term)) = leading_term(raw) {
+            if len < raw.len() {
+                start += len;
+                st.prefixes.push(Prefix {
+                    end: start,
+                    display: term,
+                    converted: true,
+                });
+            }
+        }
+        if start != old_start {
+            st.live_gen = st.live_gen.wrapping_add(1);
+        }
+        let mut display = String::new();
+        for prefix in &st.prefixes {
+            display.push_str(&prefix.display);
+        }
+        let tail = &st.raw_buffer[start..];
+        if let Some(term) = acronym(tail) {
+            display.push_str(&term);
+        } else if let Some((term, pending)) = pending_particle(tail) {
+            display.push_str(term);
+            display.push_str(pending);
+        } else {
+            display.push_str(&self.render_live_display(id, tail, st.live_gen, context));
+            if prefetch {
+                self.maybe_spawn_live_convert(id, tail, st.live_gen, context);
+                self.schedule_speculative_prefetch(id, tail, context);
+            }
+        }
+        display
+    }
+
+    pub(super) fn convert_composition(
+        &self,
+        context: &ContextSnapshot,
+        raw: &str,
+        names_only: bool,
+        live: (u64, u64),
+        prefixes: Vec<Prefix>,
+        displayed: &str,
+    ) -> Vec<ClauseState> {
+        if names_only
+            || (prefixes.is_empty() && !is_uppercase(raw))
+            || self.snippets.private_values().contains_in(raw)
+            || !self
+                .snippets
+                .lookup(raw, &romaji_to_hiragana(raw))
+                .is_empty()
+        {
+            return self.build_initial_clauses(context, raw, names_only, Some(live));
+        }
+        let mut prefixes = prefixes;
+        let tail = &raw[prefixes.last().map_or(0, |p| p.end)..];
+        prefixes.push(Prefix {
+            end: raw.len(),
+            display: displayed
+                .get(prefixes.iter().map(|p| p.display.len()).sum::<usize>()..)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| smart_live_preview(tail)),
+            converted: is_uppercase(tail),
+        });
+        let mut clauses = Vec::new();
+        let mut start = 0;
+        let deadline = Instant::now() + FALLBACK_WAIT;
+        for part in prefixes {
+            let piece = &raw[start..part.end];
+            start = part.end;
+            if part.converted || Instant::now() >= deadline {
+                let mut clause = ClauseState::new(Candidate {
+                    text: part.display,
+                    label: CandidateKind::AiBest,
+                    learned: false,
+                });
+                clause.push_unique(romaji_to_hiragana(piece), CandidateKind::Hiragana);
+                clause.push_unique(piece.to_owned(), CandidateKind::RawAscii);
+                clause.fetched_alts = true;
+                clauses.push(clause);
+            } else {
+                let session = (start == raw.len()).then_some(live);
+                clauses.extend(self.build_clauses_until(
+                    context,
+                    piece,
+                    false,
+                    session,
+                    Some(deadline),
+                ));
+            }
+        }
+        clauses
+    }
+}
+
+fn ch_is_uppercase_run(raw: &str) -> bool {
+    raw.as_bytes()
+        .last_chunk::<2>()
+        .is_some_and(|pair| pair.iter().all(u8::is_ascii_uppercase))
+}
+
+fn is_uppercase(raw: &str) -> bool {
+    raw.len() >= 2 && raw.bytes().all(|b| b.is_ascii_uppercase())
+}
+
+// A single consonant may begin a particle or continue an ordinary word.
+// Preview the abbreviation without recording a split until the particle exists.
+fn pending_particle(raw: &str) -> Option<(&'static str, &str)> {
+    if raw.len() < 4 || !raw.ends_with(['w', 'n', 'd', 'h', 'g', 't', 'm', 'k']) {
+        return None;
+    }
+    let (word, suffix) = raw.split_at(raw.len() - 1);
+    Some((canonical_acronym(word)?, suffix))
+}

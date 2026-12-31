@@ -225,6 +225,17 @@ impl EngineCore {
         names_only: bool,
         live_session: Option<(u64, u64)>,
     ) -> Vec<ClauseState> {
+        self.build_clauses_until(context, raw, names_only, live_session, None)
+    }
+
+    pub(super) fn build_clauses_until(
+        &self,
+        context: &ContextSnapshot,
+        raw: &str,
+        names_only: bool,
+        live_session: Option<(u64, u64)>,
+        limit: Option<Instant>,
+    ) -> Vec<ClauseState> {
         let literal = romaji_to_hiragana(raw);
         let correction = self.input_correction(raw, &literal);
         let hira = correction.kana.clone();
@@ -333,6 +344,7 @@ impl EngineCore {
         } else {
             let started = Instant::now();
             let deadline = started + INTERACTIVE_WAIT;
+            let deadline = deadline.min(limit.unwrap_or(deadline));
             let llm = self.llm.clone();
             let lexicon = self.lexicon.clone();
             let cache = self.conversion_cache.clone();
@@ -387,6 +399,7 @@ impl EngineCore {
             } else {
                 deadline
             };
+            let deadline = deadline.min(limit.unwrap_or(deadline));
             if let Some(rx) = model {
                 let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
             }
@@ -417,7 +430,15 @@ impl EngineCore {
             )
         };
 
+        // A truncated model answer must never replace an entire long reading.
+        let length = hira.chars().count();
+        let complete = |text: &str| length < 24 || text.chars().count() * 3 >= length;
         let mut segments = segments;
+        if !complete(&segments.concat()) {
+            segments.clear();
+        }
+        let zenz_res = zenz_res.filter(|(text, _)| complete(text));
+        let extra_candidates = extra_candidates.into_iter().filter(|text| complete(text));
         self.restore_names_in_clauses(raw, &mut segments);
         if literal != hira {
             for segment in &mut segments {

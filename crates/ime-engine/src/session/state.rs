@@ -13,7 +13,7 @@ pub(super) struct ClauseState {
 }
 
 pub(super) fn split_punctuation(text: &str) -> (&str, &str) {
-    let body = text.trim_end_matches(['!', '?', '！', '？']);
+    let body = text.trim_end_matches(['!', '?', '！', '？', ',', '.', '、', '。']);
     text.split_at(body.len())
 }
 
@@ -75,6 +75,7 @@ pub(super) struct LiveCacheEntry {
 #[derive(Default)]
 pub(super) struct SessionState {
     pub(super) raw_buffer: String,
+    pub(super) prefixes: Vec<super::composition::Prefix>,
     pub(super) left_context: String,
     pub(super) last_context: ContextSnapshot,
     /// The initial #1 AI proposal before the user cycled/changed candidates (for DPO logging).
@@ -173,7 +174,7 @@ impl Drop for InteractiveSlot {
 }
 
 pub(super) enum PendingNetwork {
-    InitialConvert(String, bool, u64),
+    InitialConvert(String, bool, u64, Vec<super::composition::Prefix>, String),
     ClauseAlts {
         active_idx: usize,
         before: String,
@@ -201,6 +202,8 @@ impl SessionState {
                 self.raw_buffer.clone(),
                 vkey == VK_TAB,
                 self.live_gen,
+                self.prefixes.clone(),
+                self.last_displayed.clone(),
             ))
         } else if self.converting
             && matches!(vkey, VK_SPACE | VK_TAB | VK_DOWN)

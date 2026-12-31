@@ -1,3 +1,4 @@
+mod composition;
 mod convert;
 mod live;
 mod persistence;
@@ -215,6 +216,7 @@ impl EngineCore {
                 let st = map.entry(session_id).or_default();
                 if let Some((raw, committed)) = st.last_commit.take() {
                     st.pending_request = None;
+                    st.prefixes.clear();
                     st.raw_buffer = raw.clone();
                     st.converting = false;
                     st.clauses.clear();
@@ -311,12 +313,23 @@ impl EngineCore {
         };
         if let Some((pending, token)) = request {
             match pending {
-                PendingNetwork::InitialConvert(raw_to_convert, names_only, generation) => {
-                    let clauses = self.build_initial_clauses(
+                PendingNetwork::InitialConvert(raw_to_convert, names_only, generation, prefixes, displayed) => {
+                    // Some clients include marked text (or just its trailing portion)
+                    // in the context before the caret. Never prompt with later pieces.
+                    if !prefixes.is_empty() {
+                        if context.left_context.ends_with(&displayed) {
+                            context.left_context.truncate(context.left_context.len() - displayed.len());
+                        } else if displayed.ends_with(&context.left_context) {
+                            context.left_context.clear();
+                        }
+                    }
+                    let clauses = self.convert_composition(
                         &context,
                         &raw_to_convert,
                         names_only,
-                        Some((session_id, generation)),
+                        (session_id, generation),
+                        prefixes,
+                        &displayed,
                     );
                     if clauses.is_empty() {
                         return EngineResponse::PassThrough;
@@ -568,7 +581,11 @@ impl EngineCore {
                     st.converting = false;
                     st.clauses.clear();
                     st.active_clause = 0;
-                    let display = smart_live_preview(&st.raw_buffer);
+                    let display = if st.prefixes.is_empty() {
+                        smart_live_preview(&st.raw_buffer)
+                    } else {
+                        self.render_composition(st, session_id, &context, false)
+                    };
                     st.last_displayed = display.clone();
                     self.ui.hide();
                     return EngineResponse::UpdateComposition {
@@ -584,7 +601,11 @@ impl EngineCore {
                     st.converting = false;
                     st.clauses.clear();
                     st.active_clause = 0;
-                    let display = smart_live_preview(&st.raw_buffer);
+                    let display = if st.prefixes.is_empty() {
+                        smart_live_preview(&st.raw_buffer)
+                    } else {
+                        self.render_composition(st, session_id, &context, false)
+                    };
                     st.last_displayed = display.clone();
                     self.ui.hide();
                     return EngineResponse::UpdateComposition {
@@ -638,6 +659,7 @@ impl EngineCore {
                     text: "\u{3000}".to_string(),
                 };
             } else {
+                st.prefixes.clear();
                 st.raw_buffer.push(' ');
                 st.last_displayed = st.raw_buffer.clone();
                 return EngineResponse::UpdateComposition {
@@ -651,6 +673,7 @@ impl EngineCore {
         }
 
         if vkey == VK_RETURN && !st.raw_buffer.is_empty() {
+            st.prefixes.clear();
             let raw = std::mem::take(&mut st.raw_buffer);
             let displayed = std::mem::take(&mut st.last_displayed);
             // WYSIWYG: commit the exact pre-conversion string already shown on screen,
@@ -677,6 +700,7 @@ impl EngineCore {
 
         if vkey == VK_ESCAPE && !st.raw_buffer.is_empty() {
             self.profiler.record_cancel(session_id, &st.raw_buffer);
+            st.prefixes.clear();
             st.raw_buffer.clear();
             st.last_displayed.clear();
             st.live_gen = st.live_gen.wrapping_add(1);
@@ -687,13 +711,13 @@ impl EngineCore {
         if vkey == VK_BACK && !st.raw_buffer.is_empty() {
             pop_one_display_unit(&mut st.raw_buffer);
             if st.raw_buffer.is_empty() {
+                st.prefixes.clear();
                 st.last_displayed.clear();
                 st.live_gen = st.live_gen.wrapping_add(1);
                 self.clear_live_cache(session_id);
                 return EngineResponse::Cancel;
             }
-            let display =
-                self.render_live_display(session_id, &st.raw_buffer, st.live_gen, &context);
+            let display = self.render_composition(st, session_id, &context, false);
             st.last_displayed = display.clone();
             return EngineResponse::UpdateComposition {
                 display_text: display,
@@ -705,12 +729,9 @@ impl EngineCore {
         }
 
         if let Some(c) = ch {
-            st.raw_buffer.push(c);
-            let display =
-                self.render_live_display(session_id, &st.raw_buffer, st.live_gen, &context);
+            st.extend_composition(c);
+            let display = self.render_composition(st, session_id, &context, true);
             st.last_displayed = display.clone();
-            self.maybe_spawn_live_convert(session_id, &st.raw_buffer, st.live_gen, &context);
-            self.schedule_speculative_prefetch(session_id, &st.raw_buffer, &context);
             return EngineResponse::UpdateComposition {
                 display_text: display,
                 candidates: vec![],
