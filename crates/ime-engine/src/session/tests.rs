@@ -1695,3 +1695,160 @@ fn offline_conversion_quality() {
     println!("offline quality top1={top1}/{total} top3={top3}/{total}");
     assert!(total >= 30 && failures.is_empty(), "{failures:#?}");
 }
+
+fn cache_piece(core: &EngineCore, raw: &str, text: &str) {
+    core.conversion_cache.lock().unwrap().insert(
+        EngineCore::cache_key(&ContextSnapshot::default(), raw),
+        (vec![text.to_owned()], vec![]),
+    );
+}
+
+#[test]
+fn inline_terms_survive_live_space_escape_and_deletion() {
+    let (_dir, core, server) = offline_core();
+    cache_piece(&core, "kyouha,", "今日は、");
+    cache_piece(&core, "nitsuite", "について");
+    for (id, term, expected) in [
+        (1, "ime", "IME"),
+        (2, "GPU", "GPU"),
+        (3, "XYZ", "XYZ"),
+        (4, "api", "API"),
+    ] {
+        send_str(&core, id, &format!("kyouha,{term}nitsuite"));
+        let preview = format!("きょうは、{expected}について");
+        assert_eq!(core.sessions.lock().unwrap()[&id].last_displayed, preview);
+        assert_eq!(
+            display(send_vk(&core, id, VK_SPACE)),
+            format!("今日は、{expected}について")
+        );
+        assert_eq!(display(send_vk(&core, id, VK_ESCAPE)), preview);
+        for _ in 0..4 {
+            send_vk(&core, id, VK_BACK);
+        }
+        assert_eq!(
+            core.sessions.lock().unwrap()[&id].last_displayed,
+            format!("きょうは、{expected}")
+        );
+    }
+    assert!(server.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn long_unpunctuated_composition_keeps_all_kana_and_uppercase_runs() {
+    let (_dir, core, server) = offline_core();
+    for (id, len) in [71, 72, 73, 180].into_iter().enumerate() {
+        let id = id as u64;
+        for size in 1..=72 {
+            cache_piece(&core, &"ka".repeat(size), &"か".repeat(size));
+        }
+        let expected = format!("{}XYZ{}", "か".repeat(len), "か".repeat(len));
+        send_str(
+            &core,
+            id,
+            &format!("{}XYZ{}", "ka".repeat(len), "ka".repeat(len)),
+        );
+        assert_eq!(core.sessions.lock().unwrap()[&id].last_displayed, expected);
+        assert_eq!(display(send_vk(&core, id, VK_SPACE)), expected);
+        assert!(
+            matches!(send_vk(&core, id, VK_RETURN), EngineResponse::Commit { text } if text == expected)
+        );
+    }
+    assert!(server.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn displayed_sentence_remains_editable_after_cache_changes() {
+    let (_dir, core, server) = offline_core();
+    let raw = "ashitahakittoiitenkidesu";
+    core.live_cache.lock().unwrap().insert(
+        1,
+        LiveCacheEntry {
+            generation: 0,
+            raw_prefix: raw.into(),
+            converted_prefix: "明日はきっと良い天気です".into(),
+        },
+    );
+    send_str(&core, 1, raw);
+    send_str(&core, 1, "ka");
+    cache_piece(&core, raw, "別の結果です");
+    cache_piece(&core, "ka", "か");
+    assert_eq!(
+        display(send_vk(&core, 1, VK_SPACE)),
+        "明日はきっと良い天気ですか"
+    );
+    send_vk(&core, 1, VK_ESCAPE);
+    send_vk(&core, 1, VK_BACK);
+    send_vk(&core, 1, VK_BACK);
+    assert_eq!(
+        core.sessions.lock().unwrap()[&1].raw_buffer,
+        "ashitahakittoiitenkide"
+    );
+    assert!(server.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn truncated_candidates_do_not_replace_long_readings() {
+    let (_dir, core, _server) = offline_core();
+    let raw = "kana".repeat(15);
+    cache_piece(&core, &raw, "仮名");
+    send_str(&core, 1, &raw);
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "かな".repeat(15));
+    send_str(&core, 2, "hajimeni");
+    assert_eq!(core.sessions.lock().unwrap()[&2].last_displayed, "はじめに");
+}
+
+#[test]
+fn punctuation_after_live_text_preserves_the_visible_conversion() {
+    let (_dir, core, server) = offline_core();
+    core.live_cache.lock().unwrap().insert(
+        1,
+        LiveCacheEntry {
+            generation: 0,
+            raw_prefix: "kyouha".into(),
+            converted_prefix: "今日は".into(),
+        },
+    );
+    send_str(&core, 1, "kyouha,apin");
+    assert_eq!(
+        core.sessions.lock().unwrap()[&1].last_displayed,
+        "今日は、APIn"
+    );
+    send_str(&core, 1, "o");
+    cache_piece(&core, "no", "の");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "今日は、APIの");
+    assert!(server.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn split_conversion_excludes_marked_text_from_the_prompt_context() {
+    let (_dir, core, server) = offline_core();
+    cache_piece(&core, "kana", "仮名");
+    for (id, left, expected) in [(1, "前文。XYZかな", "前文。"), (2, "Zかな", "")] {
+        send_str(&core, id, "XYZkana");
+        let response = core.handle(EngineRequest::KeyDown {
+            session_id: id,
+            vkey: VK_SPACE,
+            ch: None,
+            shift: false,
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot {
+                left_context: left.into(),
+                ..ContextSnapshot::default()
+            },
+        });
+        assert_eq!(display(response), "XYZ仮名");
+        assert_eq!(core.sessions.lock().unwrap()[&id].left_context, expected);
+    }
+    assert!(server.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn acronym_boundary_resolves_a_pending_n_without_freezing_the_reading() {
+    let (_dir, core, server) = offline_core();
+    cache_piece(&core, "nihon", "日本");
+    send_str(&core, 1, "nihonXYZ");
+    assert_eq!(core.sessions.lock().unwrap()[&1].last_displayed, "にほんXYZ");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "日本XYZ");
+    assert!(server.try_recv().unwrap().is_none());
+}
