@@ -452,3 +452,60 @@ impl EngineCore {
         vec![clause]
     }
 }
+
+impl EngineCore {
+    pub(super) fn generate_alternatives(
+        &self,
+        before: String,
+        target: String,
+        after: String,
+        full_kana: &str,
+    ) -> super::state::Alternatives {
+        use std::sync::mpsc;
+        let (target, suffix) = split_punctuation(&target);
+        let lex_match = self
+            .lexicon
+            .clause_alternatives(target, split_punctuation(&full_kana).0);
+        let reading_hint = lex_match.as_ref().map(|(r, _)| r.as_str());
+        let profile_snippet = self
+            .profiler
+            .format_for_prompt(&self.snippets.private_values(), target);
+        let llm = self.llm.clone();
+        let target = target.to_owned();
+        let model_suffix = suffix.to_owned();
+        let reading = reading_hint.map(str::to_owned);
+        let mut pending = self.start_interactive(move || {
+            let (list, _) = llm
+                .convert_clause_alternatives(
+                    &before,
+                    &target,
+                    &after,
+                    reading.as_deref(),
+                    &profile_snippet,
+                )
+                .unwrap_or_default();
+            list.into_iter()
+                .map(|alt| restore_punctuation(&alt, &model_suffix))
+                .collect::<Vec<_>>()
+        });
+        let alts = match pending.as_ref().map(|rx| rx.recv_timeout(INTERACTIVE_WAIT)) {
+            Some(Err(mpsc::RecvTimeoutError::Timeout)) => vec![],
+            result => {
+                pending = None;
+                result.and_then(Result::ok).unwrap_or_default()
+            }
+        };
+
+        let dictionary = lex_match
+            .into_iter()
+            .flat_map(|(_, list)| list)
+            .take(3 * MAX_VISIBLE_ROWS)
+            .map(|alt| restore_punctuation(&alt, suffix))
+            .collect();
+        super::state::Alternatives {
+            model: alts,
+            dictionary,
+            pending,
+        }
+    }
+}

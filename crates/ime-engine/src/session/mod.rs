@@ -1,5 +1,6 @@
 mod convert;
 mod live;
+mod persistence;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -21,8 +22,8 @@ use crate::sync::SyncHandle;
 use crate::training_log::TrainingLogger;
 
 use self::state::{
-    restore_punctuation, split_punctuation, ConversionCacheKey, ConversionCacheVal,
-    InteractiveSlot, LiveCacheEntry, SessionState, INTERACTIVE_WAIT,
+    ConversionCacheKey, ConversionCacheVal, InteractiveSlot, LiveCacheEntry, PendingNetwork,
+    SessionState,
 };
 
 const CONVERSION_CACHE_CAPACITY: usize = 512;
@@ -39,6 +40,7 @@ const VK_DOWN: u16 = 0x28;
 const VK_DELETE: u16 = 0x2E;
 
 pub struct EngineCore {
+    persistence: persistence::Persistence,
     interactive_count: Arc<AtomicUsize>,
     sessions: Mutex<HashMap<u64, SessionState>>,
     live_cache: Arc<Mutex<HashMap<u64, LiveCacheEntry>>>,
@@ -69,6 +71,7 @@ impl EngineCore {
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
         Self {
+            persistence: persistence::Persistence::new(),
             sessions: Mutex::new(HashMap::new()),
             live_cache: Arc::new(Mutex::new(HashMap::new())),
             interactive_count: Arc::default(),
@@ -133,7 +136,7 @@ impl EngineCore {
         context: &ContextSnapshot,
         raw: &str,
         committed: &str,
-        commit_method: &str,
+        commit_method: &'static str,
         initial_ai_proposal: Option<&str>,
     ) {
         let private = self.snippets.private_values();
@@ -144,24 +147,56 @@ impl EngineCore {
         {
             return;
         }
-        self.profiler.record_commit(session_id, raw, committed);
-        // Keep learning ordered with session edits, but release other sessions before training log and SQLite writes.
+        let profiler = self.profiler.clone();
+        let changed = profiler.learn_commit(session_id, raw, committed);
         drop(sessions);
-        let kana = romaji_to_hiragana(raw);
-        self.training_log.log_commit(context, raw, &kana, committed);
-        let started = std::time::Instant::now();
-        let result = self.storage.record_commit(
-            session_id,
-            context,
-            raw,
-            &kana,
-            committed,
-            commit_method,
-            initial_ai_proposal,
+        let (log, storage, sync) = (
+            self.training_log.clone(),
+            self.storage.clone(),
+            self.sync.clone(),
         );
-        crate::diagnostics::commit_storage(started.elapsed(), result.err());
-        if let Some(sync) = &self.sync {
-            sync.notify_activity();
+        let (context, raw, committed) = (context.clone(), raw.to_owned(), committed.to_owned());
+        let rejected = initial_ai_proposal.map(str::to_owned);
+        self.persistence.submit(move || {
+            if changed {
+                profiler.save_best_effort();
+            }
+            let kana = romaji_to_hiragana(&raw);
+            log.log_commit(&context, &raw, &kana, &committed);
+            let started = std::time::Instant::now();
+            let result = storage.record_commit(
+                session_id,
+                &context,
+                &raw,
+                &kana,
+                &committed,
+                commit_method,
+                rejected.as_deref(),
+            );
+            crate::diagnostics::commit_storage(started.elapsed(), result.err());
+            if let Some(sync) = sync {
+                sync.notify_activity();
+            }
+        });
+    }
+
+    fn show_conversion(&self, st: &SessionState) -> EngineResponse {
+        let display_text = st.full_display_text();
+        let (candidates, selected_index) = st.active_candidates();
+        let header = st.clause_header();
+        let active_clause_utf16 = st.active_clause_utf16();
+        self.ui.show(
+            candidates.clone(),
+            selected_index,
+            st.caret_rect,
+            header.clone(),
+        );
+        EngineResponse::UpdateComposition {
+            display_text,
+            candidates,
+            selected_index,
+            clause_header: header,
+            active_clause_utf16,
         }
     }
 
@@ -179,6 +214,7 @@ impl EngineCore {
                 let mut map = self.sessions.lock().unwrap();
                 let st = map.entry(session_id).or_default();
                 if let Some((raw, committed)) = st.last_commit.take() {
+                    st.pending_request = None;
                     st.raw_buffer = raw.clone();
                     st.converting = false;
                     st.clauses.clear();
@@ -201,6 +237,7 @@ impl EngineCore {
             } => {
                 let mut map = self.sessions.lock().unwrap();
                 let st = map.entry(session_id).or_default();
+                st.pending_request = None;
                 self.delete_learned_candidate_locked(session_id, st, Some(candidate_index))
             }
             EngineRequest::FocusChanged {
@@ -260,172 +297,61 @@ impl EngineCore {
             });
         }
 
-        // 1. Check if this key triggers initial segmented conversion OR lazy per-clause alternative fetch
-        enum PendingNetwork {
-            None,
-            InitialConvert(String, bool, u64),
-            ClauseAlts {
-                active_idx: usize,
-                before: String,
-                target: String,
-                after: String,
-                full_kana: String,
-            },
-        }
-
-        let pending = {
+        // Any new key supersedes an outstanding request, even after a reset and ID reuse.
+        let request = {
             let mut map = self.sessions.lock().unwrap();
             let st = map.entry(session_id).or_default();
-
-            if matches!(vkey, VK_SPACE | VK_TAB)
-                && !shift
-                && !st.raw_buffer.is_empty()
-                && !st.converting
-            {
-                PendingNetwork::InitialConvert(st.raw_buffer.clone(), vkey == VK_TAB, st.live_gen)
-            } else if st.converting
-                && matches!(vkey, VK_SPACE | VK_TAB | VK_DOWN)
-                && !shift
-                && st
-                    .clauses
-                    .get(st.active_clause)
-                    .map(|c| !c.fetched_alts)
-                    .unwrap_or(false)
-            {
-                let (before, target, after) = st.surrounding_for_active();
-                let full_kana = romaji_to_hiragana(&st.raw_buffer);
+            let pending = st.plan_conversion(vkey, shift);
+            st.pending_request = None;
+            pending.map(|plan| {
+                let token = Arc::new(());
+                st.pending_request = Some(token.clone());
+                (plan, token)
+            })
+        };
+        if let Some((pending, token)) = request {
+            match pending {
+                PendingNetwork::InitialConvert(raw_to_convert, names_only, generation) => {
+                    let clauses = self.build_initial_clauses(
+                        &context,
+                        &raw_to_convert,
+                        names_only,
+                        Some((session_id, generation)),
+                    );
+                    if clauses.is_empty() {
+                        return EngineResponse::PassThrough;
+                    }
+                    let mut map = self.sessions.lock().unwrap();
+                    let Some(st) = map.get_mut(&session_id) else {
+                        return EngineResponse::PassThrough;
+                    };
+                    if !st.accept_request(&token) {
+                        return EngineResponse::PassThrough;
+                    }
+                    st.begin_conversion(context, clauses);
+                    return self.show_conversion(st);
+                }
                 PendingNetwork::ClauseAlts {
-                    active_idx: st.active_clause,
+                    active_idx,
                     before,
                     target,
                     after,
                     full_kana,
+                } => {
+                    let alts = self.generate_alternatives(before, target, after, &full_kana);
+                    let mut map = self.sessions.lock().unwrap();
+                    let Some(st) = map.get_mut(&session_id) else {
+                        return EngineResponse::PassThrough;
+                    };
+                    if !st.accept_request(&token) {
+                        return EngineResponse::PassThrough;
+                    }
+                    if let Some(clause) = st.clauses.get_mut(active_idx) {
+                        clause.apply_alternatives(alts);
+                    }
+                    return self.show_conversion(st);
                 }
-            } else {
-                PendingNetwork::None
             }
-        };
-
-        match pending {
-            PendingNetwork::InitialConvert(raw_to_convert, names_only, generation) => {
-                let clauses = self.build_initial_clauses(
-                    &context,
-                    &raw_to_convert,
-                    names_only,
-                    Some((session_id, generation)),
-                );
-                if clauses.is_empty() {
-                    return EngineResponse::PassThrough;
-                }
-                let mut map = self.sessions.lock().unwrap();
-                let st = map.entry(session_id).or_default();
-                st.left_context = context.left_context.clone();
-                st.last_context = context.clone();
-                st.caret_rect = context.caret_rect;
-                st.converting = true;
-                st.clauses = clauses;
-                st.active_clause = 0;
-
-                let display_text = st.full_display_text();
-                st.initial_ai_proposal = Some(display_text.clone());
-                let (candidates, selected_index) = st.active_candidates();
-                let header = st.clause_header();
-                let active_clause_utf16 = st.active_clause_utf16();
-                self.ui.show(
-                    candidates.clone(),
-                    selected_index,
-                    st.caret_rect,
-                    header.clone(),
-                );
-                return EngineResponse::UpdateComposition {
-                    display_text,
-                    candidates,
-                    selected_index,
-                    clause_header: header,
-                    active_clause_utf16,
-                };
-            }
-            PendingNetwork::ClauseAlts {
-                active_idx,
-                before,
-                target,
-                after,
-                full_kana,
-            } => {
-                let (target, suffix) = split_punctuation(&target);
-                let lex_match = self
-                    .lexicon
-                    .clause_alternatives(target, split_punctuation(&full_kana).0);
-                let reading_hint = lex_match.as_ref().map(|(r, _)| r.as_str());
-                let profile_snippet = self
-                    .profiler
-                    .format_for_prompt(&self.snippets.private_values(), target);
-                let llm = self.llm.clone();
-                let target = target.to_owned();
-                let model_suffix = suffix.to_owned();
-                let reading = reading_hint.map(str::to_owned);
-                let mut pending = self.start_interactive(move || {
-                    let (list, _) = llm
-                        .convert_clause_alternatives(
-                            &before,
-                            &target,
-                            &after,
-                            reading.as_deref(),
-                            &profile_snippet,
-                        )
-                        .unwrap_or_default();
-                    list.into_iter()
-                        .map(|alt| restore_punctuation(&alt, &model_suffix))
-                        .collect::<Vec<_>>()
-                });
-                let alts = match pending.as_ref().map(|rx| rx.recv_timeout(INTERACTIVE_WAIT)) {
-                    Some(Err(mpsc::RecvTimeoutError::Timeout)) => vec![],
-                    result => {
-                        pending = None;
-                        result.and_then(Result::ok).unwrap_or_default()
-                    }
-                };
-
-                let mut map = self.sessions.lock().unwrap();
-                let st = map.entry(session_id).or_default();
-                if let Some(clause) = st.clauses.get_mut(active_idx) {
-                    clause.pending_alts = pending;
-                    for alt in alts {
-                        clause.push_unique(alt, CandidateKind::AiBest);
-                    }
-                    if let Some((_, lex_alts)) = lex_match {
-                        for alt in lex_alts.into_iter().take(3 * MAX_VISIBLE_ROWS) {
-                            clause.push_unique(
-                                restore_punctuation(&alt, suffix),
-                                CandidateKind::Kanji,
-                            );
-                        }
-                    }
-                    clause.fetched_alts = true;
-                    if clause.candidates.len() > 1 {
-                        clause.selected_index =
-                            (clause.selected_index + 1) % clause.candidates.len();
-                    }
-                }
-                let display_text = st.full_display_text();
-                let (candidates, selected_index) = st.active_candidates();
-                let header = st.clause_header();
-                let active_clause_utf16 = st.active_clause_utf16();
-                self.ui.show(
-                    candidates.clone(),
-                    selected_index,
-                    st.caret_rect,
-                    header.clone(),
-                );
-                return EngineResponse::UpdateComposition {
-                    display_text,
-                    candidates,
-                    selected_index,
-                    clause_header: header,
-                    active_clause_utf16,
-                };
-            }
-            PendingNetwork::None => {}
         }
 
         let mut map = self.sessions.lock().unwrap();

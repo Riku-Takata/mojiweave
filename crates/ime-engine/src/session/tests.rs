@@ -2,10 +2,10 @@ use std::time::{Duration, Instant};
 
 use protocol::CaretRect;
 
+use super::state::{split_punctuation, ClauseState, LiveCacheEntry};
 use super::*;
-use super::state::{ClauseState, LiveCacheEntry};
-use crate::romaji::{hiragana_to_katakana, romaji_to_hiragana};
 use crate::llm::LlmConfig;
+use crate::romaji::{hiragana_to_katakana, romaji_to_hiragana};
 use std::fs;
 use tempfile::TempDir;
 
@@ -693,6 +693,7 @@ fn private_commits_and_rejected_snippets_never_train() {
     assert!(
         matches!(auto, EngineResponse::CommitAndStart { commit_text, .. } if commit_text == PRIVATE)
     );
+    core.persistence.flush();
     assert!(!dir.path().join("profile.json").exists());
     assert!(!dir.path().join("train.jsonl").exists());
     assert_eq!(
@@ -765,6 +766,7 @@ fn legacy_profile_and_context_are_filtered_before_http_and_storage() {
     );
     send_vk(&core, 1, 0x32);
     let path = dir.path();
+    core.persistence.flush();
     assert_eq!(core.storage.export_sft_jsonl(&path.join("sft")).unwrap(), 1);
     assert_eq!(core.storage.export_dpo_jsonl(&path.join("dpo")).unwrap(), 1);
     for file in ["train.jsonl", "sft", "dpo"] {
@@ -1390,12 +1392,14 @@ fn sqlite_failure_preserves_commit_and_next_input() {
         db.query_row("SELECT COUNT(*) FROM commits", [], |r| r.get::<_, i64>(0))
             .unwrap()
     };
+    core.persistence.flush();
     assert_eq!(count(), 0);
     db.execute_batch("DROP TRIGGER fail_vocab").unwrap();
     send_str(&core, 1, "ki");
     assert!(
         matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "き")
     );
+    core.persistence.flush();
     assert_eq!(count(), 1);
 }
 
@@ -1407,23 +1411,18 @@ fn blocked_sqlite_writer_releases_session_lock() {
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
     send_str(&core, 1, "ka");
+    let (tx, rx) = mpsc::channel();
     std::thread::scope(|scope| {
-        let commit = scope.spawn(|| send_vk(&core, 1, VK_RETURN));
-        // Training log is written after session state changes and before the SQL transaction.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let log = dir.path().join("train.jsonl");
-        while !log.metadata().is_ok_and(|m| m.len() > 0) {
-            assert!(Instant::now() < deadline, "commit did not reach storage");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(!commit.is_finished());
-        assert!(
-            core.sessions.try_lock().is_ok(),
-            "unrelated sessions blocked by SQLite"
-        );
+        scope.spawn(|| tx.send(send_vk(&core, 1, VK_RETURN)).unwrap());
+        let response = rx.recv_timeout(Duration::from_secs(2));
         writer.rollback().unwrap();
-        assert!(matches!(commit.join().unwrap(), EngineResponse::Commit { text } if text == "か"));
+        assert!(matches!(response, Ok(EngineResponse::Commit { text }) if text == "か"));
     });
+    core.persistence.flush();
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM commits", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
 }
 
 #[test]
@@ -1432,6 +1431,7 @@ fn offline_input_latency() {
     let (_dir, core, _server) = offline_core();
     let mut typing = Vec::new();
     let mut enter = Vec::new();
+    let mut drained = Vec::new();
     for i in 0..220 {
         let start = Instant::now();
         send_str(&core, 1, "kana");
@@ -1439,22 +1439,29 @@ fn offline_input_latency() {
         let start = Instant::now();
         let result = send_vk(&core, 1, VK_RETURN);
         let committed = start.elapsed();
+        core.persistence.flush();
+        let persisted = start.elapsed();
         assert!(matches!(result, EngineResponse::Commit { text } if text == "かな"));
         if i >= 20 {
             typing.push(typed.as_nanos());
             enter.push(committed.as_nanos());
+            drained.push(persisted.as_nanos());
         }
     }
-    for (label, mut samples) in [("typing_4_keys", typing), ("enter", enter)] {
-        samples.sort_unstable();
-        let us = |p: usize| samples[samples.len() * p / 100 - 1] as f64 / 1000.0;
-        println!(
-            "latency {label} (us, n=200) p50={:.2} p95={:.2} p99={:.2}",
-            us(50),
-            us(95),
-            us(99)
-        );
-    }
+    report_latency("typing_4_keys", typing);
+    report_latency("enter", enter);
+    report_latency("enter_through_flush", drained);
+}
+
+fn report_latency(label: &str, mut samples: Vec<u128>) {
+    samples.sort_unstable();
+    let us = |p: usize| samples[samples.len() * p / 100 - 1] as f64 / 1000.0;
+    println!(
+        "latency {label} (us, n=200) p50={:.2} p95={:.2} p99={:.2}",
+        us(50),
+        us(95),
+        us(99)
+    );
 }
 
 #[test]
@@ -1477,4 +1484,128 @@ fn invalid_model_json_falls_back_without_poisoning_retry() {
     send_vk(&core, 1, VK_ESCAPE);
     assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "漢字");
     worker.join().unwrap();
+}
+
+#[test]
+#[ignore = "isolated persistence costs, use release build"]
+fn persistence_phase_latency() {
+    let (dir, core, _server) = offline_core();
+    let log = TrainingLogger::new(dir.path().join("phase.jsonl"));
+    let ctx = ContextSnapshot::default();
+    let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+    for i in 0..220 {
+        let start = Instant::now();
+        core.profiler.record_commit(1, "kana", "かな");
+        let profile = start.elapsed();
+        let start = Instant::now();
+        log.log_commit(&ctx, "kana", "かな", "かな");
+        let training = start.elapsed();
+        let start = Instant::now();
+        core.storage
+            .record_commit(1, &ctx, "kana", "かな", "かな", "live_enter", None)
+            .unwrap();
+        if i >= 20 {
+            let sqlite = start.elapsed();
+            for (sample, duration) in samples.iter_mut().zip([profile, training, sqlite]) {
+                sample.push(duration.as_nanos());
+            }
+        }
+    }
+    for (label, values) in ["profile", "training", "sqlite"].into_iter().zip(samples) {
+        report_latency(label, values);
+    }
+}
+
+#[test]
+fn late_conversion_cannot_replace_reused_session() {
+    let (_dir, core, server) = offline_core();
+    send_str(&core, 1, "kanji");
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| send_vk(&core, 1, VK_SPACE));
+        let req = server
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        core.handle(EngineRequest::Reset { session_id: 1 });
+        send_str(&core, 1, "ka");
+        req.respond(tiny_http::Response::from_string(
+            r#"{"message":{"content":"漢字"}}"#,
+        ))
+        .unwrap();
+        assert!(matches!(
+            request.join().unwrap(),
+            EngineResponse::PassThrough
+        ));
+        assert!(
+            matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "か")
+        );
+    });
+}
+
+#[test]
+fn shutdown_drains_ordered_commits_and_learning_is_immediate() {
+    let (dir, core, _server) = offline_core();
+    for raw in ["ka", "ki", "ku"] {
+        send_str(&core, 1, raw);
+        send_vk(&core, 1, VK_RETURN);
+    }
+    assert_eq!(
+        core.profiler.lookup_exact("ka", &Default::default()),
+        ["か"]
+    );
+    drop(core);
+    let storage = StructuredStorage::open_at(dir.path().join("test.db")).unwrap();
+    let (rows, _) = storage.export_commits_since(0, 10, &Default::default());
+    assert_eq!(
+        rows.iter()
+            .map(|r| r.committed.as_str())
+            .collect::<Vec<_>>(),
+        ["か", "き", "く"]
+    );
+    let loaded = UserProfiler::load_from(dir.path().join("profile.json"));
+    assert_eq!(loaded.lookup_exact("ku", &Default::default()), ["く"]);
+}
+
+#[test]
+fn offline_conversion_quality() {
+    let (_dir, mut core, _server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data(
+        "あめ\tword\t雨\t飴\nかみ\tword\t紙\t神\t髪\nしこう\tword\t思考\t試行\t施行\nはし\tword\t橋\t箸\t端".into()
+    ));
+    let context = ContextSnapshot::default();
+    let mut total = 0;
+    let mut top1 = 0;
+    let mut top3 = 0;
+    let mut failures = Vec::new();
+    for row in include_str!("../../testdata/conversion.tsv")
+        .lines()
+        .filter(|s| !s.starts_with('#') && !s.is_empty())
+    {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [category, raw, expected, limit] = fields.as_slice() else {
+            panic!("bad fixture {row}")
+        };
+        core.conversion_cache
+            .lock()
+            .unwrap()
+            .insert(EngineCore::cache_key(&context, raw), (vec![], vec![]));
+        let clauses = core.build_initial_clauses(&context, raw, false, None);
+        assert_eq!(clauses.len(), 1, "{row}");
+        let rank = clauses[0]
+            .candidates
+            .iter()
+            .position(|c| c.text == *expected)
+            .map_or(usize::MAX, |i| i + 1);
+        total += 1;
+        top1 += usize::from(rank == 1);
+        top3 += usize::from(rank <= 3);
+        if rank > limit.parse::<usize>().unwrap() {
+            failures.push(format!(
+                "{category}/{raw} expected {expected}, got {:?}",
+                clauses[0].candidates
+            ));
+        }
+    }
+    println!("offline quality top1={top1}/{total} top3={top3}/{total}");
+    assert!(total >= 30 && failures.is_empty(), "{failures:#?}");
 }

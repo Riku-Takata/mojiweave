@@ -89,6 +89,7 @@ pub struct UserProfiler {
     path: PathBuf,
     device_id: String,
     entries: Mutex<HashMap<String, LearnedEntry>>,
+    save_lock: Mutex<()>,
     trackers: Mutex<HashMap<u64, SessionTracker>>,
 }
 
@@ -127,6 +128,7 @@ impl UserProfiler {
             path,
             device_id,
             entries: Mutex::new(map),
+            save_lock: Mutex::new(()),
             trackers: Mutex::new(HashMap::new()),
         }
     }
@@ -150,11 +152,23 @@ impl UserProfiler {
 
     /// Record a committed text. Automatically updates frequencies AND detects split-typed
     /// corrections after a cancelled conversion.
+    #[cfg(test)]
     pub fn record_commit(&self, session_id: u64, raw_romaji: &str, committed_text: &str) {
+        if self.learn_commit(session_id, raw_romaji, committed_text) {
+            self.save_best_effort();
+        }
+    }
+
+    pub(crate) fn learn_commit(
+        &self,
+        session_id: u64,
+        raw_romaji: &str,
+        committed_text: &str,
+    ) -> bool {
         let raw = raw_romaji.trim().to_ascii_lowercase();
         let text = committed_text.trim();
         if raw.is_empty() || text.is_empty() {
-            return;
+            return false;
         }
 
         // 1. Direct learning when raw != text (or user repeatedly commits an exact domain term)
@@ -216,9 +230,7 @@ impl UserProfiler {
             learned_something = true;
         }
 
-        if learned_something {
-            self.save_best_effort();
-        }
+        learned_something
     }
 
     /// Marks a learned `(raw_romaji, text)` entry as deleted using a tombstone timestamp so it
@@ -374,7 +386,11 @@ impl UserProfiler {
         out
     }
 
-    pub(super) fn save_best_effort(&self) {
+    pub(crate) fn save_best_effort(&self) {
+        // Serialize snapshot creation and writes with remote merges and deletions.
+        let Ok(_save) = self.save_lock.lock() else {
+            return;
+        };
         let snapshot: Vec<LearnedEntry> = match self.entries.lock() {
             Ok(map) => map.values().cloned().collect(),
             Err(_) => return,

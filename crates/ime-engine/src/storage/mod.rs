@@ -446,4 +446,55 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn bulk_sync_retries_and_paging_preserve_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = StructuredStorage::open_at(dir.path().join("source.db")).unwrap();
+        let hub = StructuredStorage::open_at(dir.path().join("hub.db")).unwrap();
+        let private = crate::snippets::PrivateValues::default();
+        let rows: Vec<_> = (1..=10_000)
+            .map(|id| SyncCommitRecord {
+                local_id: id,
+                ts_epoch: id,
+                session_id: 1,
+                domain: "general".into(),
+                app_name: None,
+                window_title: None,
+                left_context: String::new(),
+                raw_romaji: format!("kana{}", id % 1000),
+                kana: "かな".into(),
+                committed: format!("仮名{}", id % 1000),
+                commit_method: "live_enter".into(),
+            })
+            .collect();
+        source.hub_ingest_training("seed", &rows, &[]).unwrap();
+        let (mut cursor, mut total) = (0, 0);
+        loop {
+            let (page, next) = source.export_commits_since(cursor, 257, &private);
+            if page.is_empty() {
+                break;
+            }
+            assert!(next > cursor && page.len() <= 257);
+            assert_eq!(
+                hub.hub_ingest_training("client", &page, &[]).unwrap().2,
+                page.len()
+            );
+            assert_eq!(hub.hub_ingest_training("client", &page, &[]).unwrap().2, 0);
+            total += page.len();
+            cursor = next;
+        }
+        assert_eq!((total, cursor), (10_000, 10_000));
+        let counts: (i64, i64, i64) = hub
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*), MIN(count), MAX(count) FROM vocabulary",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (1000, 10, 10));
+    }
 }

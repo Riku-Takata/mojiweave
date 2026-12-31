@@ -302,3 +302,43 @@ fn delete_entry_tombstone_persists_syncs_and_allows_relearning() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bulk_profile_replay_preserves_deletions_after_reload() {
+    let (dir, profiler) = test_profiler();
+    let private = PrivateValues::default();
+    let remote: Vec<_> = (0..10_000)
+        .map(|i| RemoteProfileEntry {
+            device_id: "remote".into(),
+            raw: format!("word{i}"),
+            text: format!("単語{i}"),
+            count: 2,
+            updated_epoch_secs: 100,
+            deleted_epoch_secs: 0,
+        })
+        .collect();
+    assert_eq!(
+        profiler.merge_remote_entries(&remote, &private),
+        remote.len()
+    );
+    let deletions: Vec<_> = remote
+        .iter()
+        .step_by(10)
+        .cloned()
+        .map(|mut entry| {
+            entry.deleted_epoch_secs = 200;
+            entry
+        })
+        .collect();
+    assert_eq!(profiler.merge_remote_entries(&deletions, &private), 1000);
+    drop(profiler);
+    let reloaded =
+        UserProfiler::load_from_with_device(dir.path().join("profile.json"), "test-device".into());
+    assert_eq!(reloaded.merge_remote_entries(&remote, &private), 0);
+    assert!(reloaded.lookup_exact("word9990", &private).is_empty());
+    assert_eq!(reloaded.lookup_exact("word9999", &private), ["単語9999"]);
+    assert!(reloaded
+        .export_local_for_sync(&private, 0)
+        .iter()
+        .all(|entry| entry.count == 0));
+}
