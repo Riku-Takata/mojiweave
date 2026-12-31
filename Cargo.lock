@@ -304,6 +304,7 @@ dependencies = [
 name = "ime-engine"
 version = "0.1.0"
 dependencies = [
+ "hashlink",
  "protocol",
  "rusqlite",
  "serde",

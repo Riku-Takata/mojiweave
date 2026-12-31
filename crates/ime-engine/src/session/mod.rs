@@ -25,6 +25,8 @@ use self::state::{
     InteractiveSlot, LiveCacheEntry, SessionState, INTERACTIVE_WAIT,
 };
 
+const CONVERSION_CACHE_CAPACITY: usize = 512;
+
 const VK_BACK: u16 = 0x08;
 const VK_TAB: u16 = 0x09;
 const VK_RETURN: u16 = 0x0D;
@@ -40,7 +42,7 @@ pub struct EngineCore {
     interactive_count: Arc<AtomicUsize>,
     sessions: Mutex<HashMap<u64, SessionState>>,
     live_cache: Arc<Mutex<HashMap<u64, LiveCacheEntry>>>,
-    conversion_cache: Arc<Mutex<HashMap<ConversionCacheKey, ConversionCacheVal>>>,
+    conversion_cache: Arc<Mutex<hashlink::LruCache<ConversionCacheKey, ConversionCacheVal>>>,
     prefetch_gen: Arc<Mutex<HashMap<u64, u64>>>,
     live_convert_enabled: bool,
     llm: Arc<LlmClient>,
@@ -70,7 +72,9 @@ impl EngineCore {
             sessions: Mutex::new(HashMap::new()),
             live_cache: Arc::new(Mutex::new(HashMap::new())),
             interactive_count: Arc::default(),
-            conversion_cache: Arc::new(Mutex::new(HashMap::new())),
+            conversion_cache: Arc::new(Mutex::new(hashlink::LruCache::new(
+                CONVERSION_CACHE_CAPACITY,
+            ))),
             prefetch_gen: Arc::new(Mutex::new(HashMap::new())),
             live_convert_enabled,
             llm,
@@ -121,8 +125,10 @@ impl EngineCore {
         (app, tail, raw.to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_commit_all(
         &self,
+        sessions: std::sync::MutexGuard<'_, HashMap<u64, SessionState>>,
         session_id: u64,
         context: &ContextSnapshot,
         raw: &str,
@@ -139,22 +145,21 @@ impl EngineCore {
             return;
         }
         self.profiler.record_commit(session_id, raw, committed);
+        // Keep learning ordered with session edits, but release other sessions before training log and SQLite writes.
+        drop(sessions);
         let kana = romaji_to_hiragana(raw);
         self.training_log.log_commit(context, raw, &kana, committed);
-        self.storage
-            .record_commit(session_id, context, raw, &kana, committed, commit_method);
-        if let Some(rejected) = initial_ai_proposal {
-            if rejected != committed {
-                self.storage.record_preference(
-                    context,
-                    raw,
-                    &kana,
-                    committed,
-                    rejected,
-                    "alt_candidate",
-                );
-            }
-        }
+        let started = std::time::Instant::now();
+        let result = self.storage.record_commit(
+            session_id,
+            context,
+            raw,
+            &kana,
+            committed,
+            commit_method,
+            initial_ai_proposal,
+        );
+        crate::diagnostics::commit_storage(started.elapsed(), result.err());
         if let Some(sync) = &self.sync {
             sync.notify_activity();
         }
@@ -457,6 +462,7 @@ impl EngineCore {
                         self.clear_live_cache(session_id);
                         self.ui.hide();
                         self.record_commit_all(
+                            map,
                             session_id,
                             &ctx,
                             &raw,
@@ -619,6 +625,7 @@ impl EngineCore {
                     self.clear_live_cache(session_id);
                     self.ui.hide();
                     self.record_commit_all(
+                        map,
                         session_id,
                         &ctx,
                         &raw,
@@ -681,6 +688,7 @@ impl EngineCore {
                         self.clear_live_cache(session_id);
                         self.ui.hide();
                         self.record_commit_all(
+                            map,
                             session_id,
                             &ctx,
                             &raw,
@@ -729,7 +737,15 @@ impl EngineCore {
             st.live_gen = st.live_gen.wrapping_add(1);
             st.last_commit = Some((raw.clone(), committed.clone()));
             self.clear_live_cache(session_id);
-            self.record_commit_all(session_id, &context, &raw, &committed, "live_enter", None);
+            self.record_commit_all(
+                map,
+                session_id,
+                &context,
+                &raw,
+                &committed,
+                "live_enter",
+                None,
+            );
             return EngineResponse::Commit { text: committed };
         }
 

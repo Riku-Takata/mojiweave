@@ -587,13 +587,34 @@ mod tests {
         // Mac learns a term + a private snippet value (which must never sync!)
         mac_profiler.record_commit(1, "tameapaka", "溜めアパカ");
         mac_profiler.record_commit(1, "me-ru", "secret@example.com");
-        mac_storage.record_commit(1, &ctx, "tameapaka", "ためあぱか", "溜めアパカ", "space_enter");
-        mac_storage.record_commit(1, &ctx, "me-ru", "めーる", "secret@example.com", "snippet");
-        mac_storage.record_preference(&ctx, "tameapaka", "ためあぱか", "溜めアパカ", "ためアバカ", "alt_candidate");
+        mac_storage
+            .record_commit(
+                1,
+                &ctx,
+                "tameapaka",
+                "ためあぱか",
+                "溜めアパカ",
+                "space_enter",
+                Some("ためアバカ"),
+            )
+            .unwrap();
+        mac_storage
+            .record_commit(
+                1,
+                &ctx,
+                "me-ru",
+                "めーる",
+                "secret@example.com",
+                "snippet",
+                None,
+            )
+            .unwrap();
 
         // Windows learns another term
         win_profiler.record_commit(2, "insar", "InSAR");
-        win_storage.record_commit(2, &ctx, "insar", "いんさー", "InSAR", "space_enter");
+        win_storage
+            .record_commit(2, &ctx, "insar", "いんさー", "InSAR", "space_enter", None)
+            .unwrap();
 
         // 1. Mac pushes to hub
         let mac_res = mac_sync.sync_once().unwrap();

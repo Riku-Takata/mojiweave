@@ -1354,3 +1354,127 @@ fn live_e2e_live_convert_and_typos() {
     assert_eq!(display(r_typo), "データ分析");
     let _ = send_vk(&core, 704, VK_RETURN);
 }
+
+#[test]
+fn conversion_cache_keeps_recent_hits_and_updates_at_capacity() {
+    let (_dir, core, _server) = offline_core();
+    let mut cache = core.conversion_cache.lock().unwrap();
+    let key = |i: usize| EngineCore::cache_key(&ContextSnapshot::default(), &format!("kana{i}"));
+    for i in 0..CONVERSION_CACHE_CAPACITY {
+        cache.insert(key(i), (vec![i.to_string()], vec![]));
+    }
+    assert!(cache.get(&key(0)).is_some());
+    cache.insert(key(2), (vec!["updated".into()], vec![]));
+    assert!(cache.contains_key(&key(1)));
+    cache.insert(key(CONVERSION_CACHE_CAPACITY), (vec![], vec![]));
+    assert_eq!(cache.len(), CONVERSION_CACHE_CAPACITY);
+    assert!(cache.contains_key(&key(0)));
+    assert!(!cache.contains_key(&key(1)));
+    assert_eq!(cache.get(&key(2)).unwrap().0, ["updated"]);
+}
+
+#[test]
+fn sqlite_failure_preserves_commit_and_next_input() {
+    let (dir, core, _server) = offline_core();
+    let db = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_vocab BEFORE INSERT ON vocabulary
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )
+    .unwrap();
+    send_str(&core, 1, "ka");
+    assert!(
+        matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "か")
+    );
+    let count = || {
+        db.query_row("SELECT COUNT(*) FROM commits", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(count(), 0);
+    db.execute_batch("DROP TRIGGER fail_vocab").unwrap();
+    send_str(&core, 1, "ki");
+    assert!(
+        matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "き")
+    );
+    assert_eq!(count(), 1);
+}
+
+#[test]
+fn blocked_sqlite_writer_releases_session_lock() {
+    let (dir, core, _server) = offline_core();
+    let mut db = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+    let writer = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    send_str(&core, 1, "ka");
+    std::thread::scope(|scope| {
+        let commit = scope.spawn(|| send_vk(&core, 1, VK_RETURN));
+        // Training log is written after session state changes and before the SQL transaction.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let log = dir.path().join("train.jsonl");
+        while !log.metadata().is_ok_and(|m| m.len() > 0) {
+            assert!(Instant::now() < deadline, "commit did not reach storage");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!commit.is_finished());
+        assert!(
+            core.sessions.try_lock().is_ok(),
+            "unrelated sessions blocked by SQLite"
+        );
+        writer.rollback().unwrap();
+        assert!(matches!(commit.join().unwrap(), EngineResponse::Commit { text } if text == "か"));
+    });
+}
+
+#[test]
+#[ignore = "release latency sample, run separately from parallel tests"]
+fn offline_input_latency() {
+    let (_dir, core, _server) = offline_core();
+    let mut typing = Vec::new();
+    let mut enter = Vec::new();
+    for i in 0..220 {
+        let start = Instant::now();
+        send_str(&core, 1, "kana");
+        let typed = start.elapsed();
+        let start = Instant::now();
+        let result = send_vk(&core, 1, VK_RETURN);
+        let committed = start.elapsed();
+        assert!(matches!(result, EngineResponse::Commit { text } if text == "かな"));
+        if i >= 20 {
+            typing.push(typed.as_nanos());
+            enter.push(committed.as_nanos());
+        }
+    }
+    for (label, mut samples) in [("typing_4_keys", typing), ("enter", enter)] {
+        samples.sort_unstable();
+        let us = |p: usize| samples[samples.len() * p / 100 - 1] as f64 / 1000.0;
+        println!(
+            "latency {label} (us, n=200) p50={:.2} p95={:.2} p99={:.2}",
+            us(50),
+            us(95),
+            us(99)
+        );
+    }
+}
+
+#[test]
+fn invalid_model_json_falls_back_without_poisoning_retry() {
+    let (_dir, core, server) = offline_core();
+    let worker = std::thread::spawn(move || {
+        for body in ["{", r#"{"message":{"content":"漢字"}}"#] {
+            let req = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            assert_eq!(req.url(), "/api/chat");
+            req.respond(tiny_http::Response::from_string(body)).unwrap();
+        }
+    });
+    send_str(&core, 1, "kanji");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "かんじ");
+    let key = EngineCore::cache_key(&ContextSnapshot::default(), "kanji");
+    assert!(!core.conversion_cache.lock().unwrap().contains_key(&key));
+    send_vk(&core, 1, VK_ESCAPE);
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "漢字");
+    worker.join().unwrap();
+}

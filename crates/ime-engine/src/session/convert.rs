@@ -225,18 +225,19 @@ impl EngineCore {
         let cache_key = Self::cache_key(context, raw);
 
         // 1. Check local LRU / Speculative Prefetch cache first (0ms hit!)
-        let cached = self.conversion_cache.lock().ok().and_then(|cache| {
+        let cached = self.conversion_cache.lock().ok().and_then(|mut cache| {
             cache
                 .get(&cache_key)
                 .filter(|(segs, _)| preserves_learned(segs))
+                .cloned()
                 .or_else(|| {
                     let mut prefetch_key = cache_key.clone();
                     prefetch_key.1.clear();
                     cache
                         .get(&prefetch_key)
                         .filter(|(segs, _)| preserves_learned(segs))
+                        .cloned()
                 })
-                .cloned()
         });
 
         let mut learned_fallback = None;
@@ -267,9 +268,6 @@ impl EngineCore {
                     if !res.clauses.is_empty() {
                         Self::normalize_model_result(&lexicon, &reading, &model_suffix, &mut res);
                         if let Ok(mut cache) = cache.lock() {
-                            if cache.len() >= 512 {
-                                cache.clear();
-                            }
                             cache.insert(key, (res.clauses, res.extra_candidates));
                         }
                     }
@@ -311,7 +309,7 @@ impl EngineCore {
                 .conversion_cache
                 .lock()
                 .ok()
-                .and_then(|cache| cache.get(&cache_key).cloned())
+                .and_then(|mut cache| cache.get(&cache_key).cloned())
                 .unwrap_or_default();
 
             if segments.is_empty() && zenz_res.is_none() {

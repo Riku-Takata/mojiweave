@@ -83,9 +83,6 @@ impl EngineCore {
                         elapsed.as_millis()
                     );
                     if let Ok(mut cache) = cache_arc.lock() {
-                        if cache.len() >= 512 {
-                            cache.clear();
-                        }
                         cache.insert(key, (res.clauses, res.extra_candidates));
                     }
                 }
@@ -192,7 +189,7 @@ impl EngineCore {
                 .conversion_cache
                 .try_lock()
                 .ok()
-                .and_then(|cache| cache.get(&key).map(|(segments, _)| segments.concat()));
+                .and_then(|mut cache| cache.get(&key).map(|(segments, _)| segments.concat()));
             if let Some(text) = prefetched {
                 let hira = romaji_to_hiragana(raw);
                 if Self::is_complete_live_result(&hira, &text)
