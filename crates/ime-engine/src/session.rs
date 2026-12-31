@@ -366,7 +366,7 @@ impl EngineCore {
                 return;
             }
             private.clear_sensitive_fields(&mut ctx_owned);
-            let profile_snippet = profiler.format_for_prompt(&private);
+            let profile_snippet = profiler.format_for_prompt(&private, &raw_owned);
             let (reading, suffix) = split_punctuation(&hira);
             if let Ok((mut res, elapsed)) = llm.convert_segmented(
                 "prefetch",
@@ -452,6 +452,9 @@ impl EngineCore {
         context: &ContextSnapshot,
     ) -> String {
         let preview = smart_live_preview(raw);
+        if let Some(learned) = self.profiler.live_preview(raw, &self.snippets.private_values()) {
+            return learned;
+        }
         // Never apply Japanese live kanji conversion to English/code input
         if preview == raw {
             return preview;
@@ -766,7 +769,7 @@ impl EngineCore {
                 let reading_hint = lex_match.as_ref().map(|(r, _)| r.as_str());
                 let profile_snippet = self
                     .profiler
-                    .format_for_prompt(&self.snippets.private_values());
+                    .format_for_prompt(&self.snippets.private_values(), target);
                 let llm = self.llm.clone();
                 let target = target.to_owned();
                 let model_suffix = suffix.to_owned();
@@ -1352,7 +1355,7 @@ impl EngineCore {
             return self.name_clauses(&hira);
         }
         let exact_learned = self.profiler.lookup_exact(raw, &private);
-        let profile_snippet = self.profiler.format_for_prompt(&private);
+        let profile_snippet = self.profiler.format_for_prompt(&private, raw);
         let cache_key = Self::cache_key(context, raw);
 
         // 1. Check local LRU / Speculative Prefetch cache first (0ms hit!)
@@ -1700,6 +1703,21 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn live_display_uses_active_learned_english_at_particle_boundaries() {
+        let (_dir, core, _server) = offline_core();
+        let render = |raw| core.render_live_display(1, raw, 1, &ContextSnapshot::default());
+        core.profiler.record_commit(1, "issue", "Issue");
+        assert_eq!(render("issue"), "いっすえ");
+        core.profiler.record_commit(1, "issue", "Issue");
+        assert_eq!(render("issue"), "Issue");
+        assert_eq!(render("issuewo"), "Issueを");
+        assert_eq!(render("issuewodasu"), "Issueをだす");
+        assert_eq!(render("issueka"), "いっすえか");
+        assert!(core.profiler.delete_entry("issue", "Issue"));
+        assert_eq!(render("issuewo"), "いっすえを");
     }
 
     #[test]

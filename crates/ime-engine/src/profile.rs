@@ -398,9 +398,36 @@ impl UserProfiler {
             .collect()
     }
 
+    pub fn live_preview(&self, raw: &str, private: &PrivateValues) -> Option<String> {
+        if !raw.bytes().all(|b| b.is_ascii_alphabetic()) || private.contains_in(raw) {
+            return None;
+        }
+        let input = raw.to_ascii_lowercase();
+        let map = self.entries.lock().ok()?;
+        let entry = map
+            .values()
+            .filter(|e| {
+                e.count >= 2
+                    && e.is_active()
+                    && e.text.eq_ignore_ascii_case(&e.raw)
+                    && e.is_shareable(private)
+                    && input.strip_prefix(&e.raw).is_some_and(|suffix| {
+                        suffix.is_empty() || crate::romaji::starts_with_particle(suffix)
+                    })
+            })
+            .max_by_key(|e| (e.raw.len(), e.count, e.updated_epoch_secs))?;
+        let suffix = &raw[entry.raw.len()..];
+        Some(format!(
+            "{}{}",
+            entry.text,
+            crate::romaji::romaji_to_hiragana_live(suffix)
+        ))
+    }
+
     /// Formats the top learned terms into a compact prompt snippet injected into `gemma4:12b`'s
     /// cached system prompt so the LLM adapts to the user's vocabulary (e.g. fighting games, tech).
-    pub fn format_for_prompt(&self, private: &PrivateValues) -> String {
+    pub fn format_for_prompt(&self, private: &PrivateValues, raw: &str) -> String {
+        let input = raw.to_ascii_lowercase();
         let Ok(map) = self.entries.lock() else {
             return String::new();
         };
@@ -413,9 +440,11 @@ impl UserProfiler {
             return String::new();
         }
 
+        let relevant = |entry: &LearnedEntry| !entry.raw.is_empty() && input.contains(&entry.raw);
         list.sort_by(|a, b| {
-            b.count
-                .cmp(&a.count)
+            relevant(b)
+                .cmp(&relevant(a))
+                .then_with(|| b.count.cmp(&a.count))
                 .then_with(|| b.updated_epoch_secs.cmp(&a.updated_epoch_secs))
         });
 
@@ -504,7 +533,9 @@ mod tests {
         profiler.record_commit(1, "hare", "晴れ");
 
         assert!(profiler.lookup_exact("tanaka", &private).is_empty());
-        assert!(!profiler.format_for_prompt(&private).contains("tanaka ->"));
+        assert!(!profiler
+            .format_for_prompt(&private, "")
+            .contains("tanaka ->"));
         assert!(profiler
             .export_local_for_sync(&private, 0)
             .iter()
@@ -651,7 +682,7 @@ mod tests {
         let exact = profiler.lookup_exact("tameapaka", &PrivateValues::default());
         assert_eq!(exact, vec!["溜めアパカ"]);
         assert!(profiler
-            .format_for_prompt(&PrivateValues::default())
+            .format_for_prompt(&PrivateValues::default(), "")
             .contains("tameapaka -> 溜めアパカ"));
 
         let _ = std::fs::remove_file(&tmp);
@@ -702,6 +733,19 @@ mod tests {
     }
 
     #[test]
+    fn prompt_prioritizes_current_input() {
+        let (_dir, profiler) = test_profiler();
+        profiler.record_commit(1, "issue", "Issue");
+        for index in 0..MAX_PROMPT_ENTRIES {
+            let word = format!("word{index}");
+            profiler.record_commit(1, &word, &word);
+            profiler.record_commit(1, &word, &word);
+        }
+        let prompt = profiler.format_for_prompt(&PrivateValues::default(), "Issuewo");
+        assert_eq!(prompt.lines().nth(2), Some("- issue -> Issue"));
+    }
+
+    #[test]
     fn delete_entry_tombstone_persists_syncs_and_allows_relearning() {
         let dir = std::env::temp_dir().join(format!(
             "ai_ime_profile_tombstone_test_{}",
@@ -725,7 +769,7 @@ mod tests {
         assert!(mac.delete_entry("yamada", "関係ない文言"));
         assert!(!mac.delete_entry("yamada", "関係ない文言"));
         assert!(mac.lookup_exact("yamada", &private).is_empty());
-        assert!(!mac.format_for_prompt(&private).contains("関係ない文言"));
+        assert!(!mac.format_for_prompt(&private, "").contains("関係ない文言"));
 
         let mac_reloaded = UserProfiler::load_from_with_device(mac_path.clone(), "mac".to_string());
         assert!(mac_reloaded.lookup_exact("yamada", &private).is_empty());
