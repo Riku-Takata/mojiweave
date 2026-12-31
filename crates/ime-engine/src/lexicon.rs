@@ -4,13 +4,20 @@
 pub struct Lexicon {
     data: String,
     offsets: Vec<usize>,
+    preview: std::collections::HashMap<String, String>,
 }
 
 impl Lexicon {
     pub fn load() -> Self {
         let path = crate::paths::app_root_dir().join("data/lexicon.tsv");
-        match std::fs::read_to_string(path) {
-            Ok(data) => Self::from_data(data),
+        match std::fs::read_to_string(&path) {
+            Ok(data) => {
+                let mut result = Self::from_data(data);
+                if let Ok(index) = std::fs::read_to_string(path.with_file_name("preview.tsv")) {
+                    result.load_preview(&index);
+                }
+                result
+            }
             Err(e) => {
                 eprintln!("Optional reading dictionary unavailable: {e}");
                 Self::default()
@@ -27,7 +34,100 @@ impl Lexicon {
                 Some(start)
             })
             .collect();
-        Self { data, offsets }
+        Self {
+            data,
+            offsets,
+            ..Self::default()
+        }
+    }
+
+    pub fn load_preview(&mut self, index: &str) {
+        self.preview = index
+            .lines()
+            .filter_map(|line| {
+                let (reading, word) = line.split_once('\t')?;
+                if word.is_empty() || word.contains('\t') || reading.chars().count() < 2 {
+                    return None;
+                }
+                Some((reading.to_owned(), word.to_owned()))
+            })
+            .collect();
+    }
+
+    // Bounded grammar: word [+ particle [+ word]] [+ auxiliary].
+    // A longer exact match always wins. Never guess a missing component.
+    pub fn short_preview(&self, reading: &str) -> Option<String> {
+        if self.preview.is_empty()
+            || !(6..=60).contains(&reading.len())
+            || !reading
+                .chars()
+                .all(|c| ('ぁ'..='ゖ').contains(&c) || c == 'ー')
+        {
+            return None;
+        }
+        if let Some(word) = self.preview.get(reading) {
+            return Some(word.clone());
+        }
+        for suffix in ["でした", "です", "ます", "する", "した", "だ", ""] {
+            let Some(body) = reading.strip_suffix(suffix) else {
+                continue;
+            };
+            if let Some(word) = self.preview.get(body) {
+                return Some(format!("{word}{suffix}"));
+            }
+            for (i, particle) in body.char_indices().skip(2) {
+                if !matches!(
+                    particle,
+                    'を' | 'に' | 'は' | 'が' | 'で' | 'の' | 'と' | 'も' | 'へ'
+                ) {
+                    continue;
+                }
+                let Some(left) = self.preview.get(&body[..i]) else {
+                    continue;
+                };
+                let right = &body[i + particle.len_utf8()..];
+                let tail = if right.is_empty() {
+                    ""
+                } else if let Some(word) = self.preview.get(right) {
+                    word
+                } else {
+                    continue;
+                };
+                // Unranked dictionary words can look like a word plus a particle.
+                if self.lookup(body, "word").is_empty() {
+                    return Some(format!("{left}{particle}{tail}{suffix}"));
+                }
+            }
+        }
+        None
+    }
+
+    // While a syllable is unfinished keep a known left side visible. This
+    // is display-only: do not store a split or suppress later model results.
+    pub fn partial_preview(&self, preview: &str) -> Option<String> {
+        if self.preview.is_empty() || preview.len() > 60 {
+            return None;
+        }
+        let kana = preview.trim_end_matches(|c: char| c.is_ascii_lowercase());
+        if kana.len() < preview.len() {
+            if let Some(word) = self.short_preview(kana) {
+                return Some(word + &preview[kana.len()..]);
+            }
+        }
+        for (i, particle) in kana.char_indices().skip(2) {
+            if matches!(
+                particle,
+                'を' | 'に' | 'は' | 'が' | 'で' | 'の' | 'と' | 'も' | 'へ'
+            ) && i + particle.len_utf8() < kana.len()
+            {
+                if let Some(word) = self.preview.get(&kana[..i]) {
+                    if self.lookup(kana, "word").is_empty() {
+                        return Some(format!("{word}{}", &preview[i..]));
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn lookup(&self, reading: &str, kind: &str) -> Vec<&str> {

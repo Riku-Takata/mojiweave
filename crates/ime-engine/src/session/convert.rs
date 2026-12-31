@@ -392,6 +392,7 @@ impl EngineCore {
             } else if zenz_res.is_none()
                 && exact_learned.is_empty()
                 && canonical_acronym(body).is_none()
+                && !(self.live_convert_enabled && self.lexicon.short_preview(split_punctuation(&hira).0).is_some())
                 && self.lexicon.lookup(&hira, "person").is_empty()
                 && self.lexicon.lookup(&hira, "word").is_empty()
             {
@@ -525,6 +526,11 @@ impl EngineCore {
                 text
             };
             clause.push_unique(self.restore_names(raw, &text), CandidateKind::Kanji);
+        }
+        if self.live_convert_enabled && body.bytes().all(|b| b.is_ascii_lowercase()) {
+            if let Some(word) = self.lexicon.short_preview(reading) {
+                clause.push_unique(restore_punctuation(&word, suffix), CandidateKind::Kanji);
+            }
         }
         for text in self.lexicon.lookup(reading, "word") {
             clause.push_unique(restore_punctuation(text, suffix), CandidateKind::Kanji);

@@ -12,3 +12,4 @@ data/ai_ime.db-wal
 *.old
 
 /data/lexicon.tsv
+/data/preview.tsv
