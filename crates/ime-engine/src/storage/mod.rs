@@ -196,6 +196,7 @@ impl StructuredStorage {
         self.path.display().to_string()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_commit(
         &self,
         session_id: u64,
@@ -204,20 +205,20 @@ impl StructuredStorage {
         kana: &str,
         committed: &str,
         commit_method: &str,
-    ) {
+        rejected: Option<&str>,
+    ) -> Result<(), CommitError> {
         let raw = raw.trim();
         let committed = committed.trim();
         if raw.len() < 2 || committed.is_empty() {
-            return;
+            return Ok(());
         }
         let now = epoch_secs();
         let domain = classify_domain(context.app_name.as_deref(), context.window_title.as_deref());
         let raw_lower = raw.to_ascii_lowercase();
 
-        let Ok(conn) = self.conn.lock() else {
-            return;
-        };
-        let _ = conn.execute(
+        let mut conn = self.conn.lock().map_err(|_| CommitError::Poisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO commits (ts_epoch, session_id, domain, app_name, window_title, left_context, raw_romaji, kana, committed, commit_method)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
@@ -232,57 +233,31 @@ impl StructuredStorage {
                 committed,
                 commit_method,
             ],
-        );
+        )?;
 
         if committed.chars().count() <= 32 {
-            let _ = conn.execute(
+            tx.execute(
                 "INSERT INTO vocabulary (raw_romaji, text, domain, count, last_ts)
                  VALUES (?1, ?2, ?3, 1, ?4)
                  ON CONFLICT(raw_romaji, text, domain)
                  DO UPDATE SET count = count + 1, last_ts = excluded.last_ts",
                 params![raw_lower, committed, domain, now],
-            );
+            )?;
         }
-    }
 
-    /// Records a DPO preference pair: AI proposed `rejected`, but user chose `chosen`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_preference(
-        &self,
-        context: &ContextSnapshot,
-        raw: &str,
-        kana: &str,
-        chosen: &str,
-        rejected: &str,
-        reason: &str,
-    ) {
-        let raw = raw.trim();
-        let chosen = chosen.trim();
-        let rejected = rejected.trim();
-        if raw.len() < 2 || chosen.is_empty() || rejected.is_empty() || chosen == rejected {
-            return;
+        if let Some(rejected) = rejected
+            .map(str::trim)
+            .filter(|r| !r.is_empty() && *r != committed)
+        {
+            tx.execute(
+                "INSERT INTO preferences (ts_epoch, domain, app_name, left_context, raw_romaji, kana, chosen, rejected, reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'alt_candidate')",
+                params![now, domain, context.app_name.as_deref(), context.left_context,
+                        raw, kana, committed, rejected],
+            )?;
         }
-        let now = epoch_secs();
-        let domain = classify_domain(context.app_name.as_deref(), context.window_title.as_deref());
-
-        let Ok(conn) = self.conn.lock() else {
-            return;
-        };
-        let _ = conn.execute(
-            "INSERT INTO preferences (ts_epoch, domain, app_name, left_context, raw_romaji, kana, chosen, rejected, reason)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                now,
-                domain,
-                context.app_name.as_deref(),
-                context.left_context,
-                raw,
-                kana,
-                chosen,
-                rejected,
-                reason,
-            ],
-        );
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn print_stats(&self) -> Result<(), rusqlite::Error> {
@@ -328,6 +303,18 @@ impl StructuredStorage {
     }
 }
 
+#[derive(Debug)]
+pub enum CommitError {
+    Poisoned,
+    Sqlite(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for CommitError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
 pub(super) fn epoch_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -365,6 +352,40 @@ mod tests {
     }
 
     #[test]
+    fn failed_preference_rolls_back_history_and_vocabulary_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StructuredStorage::open_at(dir.path().join("test.db")).unwrap();
+        let ctx = ContextSnapshot::default();
+        let save = |rejected| {
+            storage.record_commit(1, &ctx, "kana", "かな", "仮名", "space_enter", rejected)
+        };
+        save(None).unwrap();
+        storage
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_preference BEFORE INSERT ON preferences
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+        assert!(matches!(save(Some("かな")), Err(CommitError::Sqlite(_))));
+        let conn = storage.conn.lock().unwrap();
+        let counts: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM commits), (SELECT count FROM vocabulary),
+                    (SELECT COUNT(*) FROM preferences)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (1, 1, 0));
+        conn.execute_batch("DROP TRIGGER fail_preference").unwrap();
+        drop(conn);
+        save(Some("かな")).unwrap();
+    }
+
+    #[test]
     fn records_commits_preferences_and_exports_sft_dpo() {
         let dir = std::env::temp_dir().join(format!("ai_ime_sql_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -378,15 +399,17 @@ mod tests {
             caret_rect: None,
         };
 
-        storage.record_commit(1, &ctx, "sanrann", "さんらん", "散乱", "space_enter");
-        storage.record_preference(
-            &ctx,
-            "shuseisuru",
-            "しゅうせいする",
-            "修正する",
-            "守勢する",
-            "alt_candidate",
-        );
+        storage
+            .record_commit(
+                1,
+                &ctx,
+                "shuseisuru",
+                "しゅうせいする",
+                "修正する",
+                "space_enter",
+                Some("守勢する"),
+            )
+            .unwrap();
 
         let sft_path = dir.join("sft.jsonl");
         let dpo_path = dir.join("dpo.jsonl");

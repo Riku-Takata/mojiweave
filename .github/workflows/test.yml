@@ -1,6 +1,7 @@
 name: Workspace tests
 
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches: [main]
@@ -9,6 +10,24 @@ permissions:
   contents: read
 
 jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise optimized engine and protocol
+        run: cargo test --locked --workspace --release
+      - name: Measure offline input and commit latency
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p ime-engine session::tests::offline_input_latency -- --exact --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/latency.log"
+          echo '### Offline engine latency (release, no model)' >> "$GITHUB_STEP_SUMMARY"
+          for phase in typing_4_keys enter; do
+            grep -oE "latency $phase .*p99=[0-9.]+" "$RUNNER_TEMP/latency.log" >> "$GITHUB_STEP_SUMMARY"
+            echo >> "$GITHUB_STEP_SUMMARY"
+          done
+
   test:
     strategy:
       fail-fast: false
@@ -22,6 +41,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -B scripts/test_build_lexicon.py
+      - name: Check Rust correctness across workspace targets
+        run: |
+          rustup component add clippy
+          cargo clippy --locked --workspace --all-targets -- -D clippy::correctness -D unused_must_use
       - run: cargo build --locked --workspace
       - run: cargo test --locked --workspace
       - name: Build and verify the signed InputMethodKit bundle

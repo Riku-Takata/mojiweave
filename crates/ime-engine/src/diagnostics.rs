@@ -64,6 +64,27 @@ fn record(mut event: Value) {
     }
 }
 
+pub fn commit_storage(elapsed: std::time::Duration, error: Option<crate::storage::CommitError>) {
+    if EVENTS.get().is_some() {
+        // Never log SQLite messages, file paths or input contents.
+        use crate::storage::CommitError;
+        let (result, code) = match error {
+            None => ("ok", None),
+            Some(CommitError::Poisoned) => ("lock_poisoned", None),
+            Some(CommitError::Sqlite(e)) => (
+                "sqlite_error",
+                e.sqlite_error().map(|err| err.extended_code),
+            ),
+        };
+        record(json!({
+            "event": "commit_storage",
+            "elapsed_us": elapsed.as_micros(),
+            "result": result,
+            "sqlite_code": code,
+        }));
+    }
+}
+
 pub fn conversion(result: &'static str) {
     if EVENTS.get().is_some() {
         record(json!({"event":"conversion","result":result}));
