@@ -1,0 +1,321 @@
+use std::time::Duration;
+
+use protocol::ContextSnapshot;
+
+use crate::romaji::{hiragana_to_katakana, romaji_to_hiragana, smart_live_preview};
+
+use super::state::{
+    restore_punctuation, split_learned_punctuation, split_punctuation, LiveCacheEntry,
+};
+use super::EngineCore;
+
+impl EngineCore {
+    /// Prefetch at safe boundaries or after a 180ms pause while `gemma4:12b`
+    /// is warm in VRAM, pre-computes the conversion in background so `Space` hits in ~0ms!
+    pub(super) fn schedule_speculative_prefetch(&self, session_id: u64, raw: &str, context: &ContextSnapshot) {
+        if raw.len() < 3 || !self.llm.is_warm() {
+            return;
+        }
+        let hira = romaji_to_hiragana(raw);
+        if !self.snippets.lookup(raw, &hira).is_empty() {
+            return;
+        }
+        let (body, _) = split_punctuation(raw);
+        if body.is_empty() {
+            return;
+        }
+        let key = Self::cache_key(context, raw);
+        if let Ok(cache) = self.conversion_cache.lock() {
+            if cache.contains_key(&key) {
+                return;
+            }
+        }
+
+        let my_gen = {
+            let mut gens = self.prefetch_gen.lock().unwrap();
+            let entry = gens.entry(session_id).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+
+        let gens_arc = self.prefetch_gen.clone();
+        let llm = self.llm.clone();
+        let lexicon = self.lexicon.clone();
+        let profiler = self.profiler.clone();
+        let snippets = self.snippets.clone();
+        let cache_arc = self.conversion_cache.clone();
+        let raw_owned = raw.to_string();
+        let mut ctx_owned = context.clone();
+
+        let at_boundary = Self::is_safe_live_boundary(&hira);
+        let prefetch = move || {
+            if !at_boundary {
+                std::thread::sleep(Duration::from_millis(180));
+            }
+            let still_latest = gens_arc
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&session_id).copied())
+                == Some(my_gen);
+            if !still_latest {
+                return;
+            }
+            let hira = romaji_to_hiragana(&raw_owned);
+            let private = snippets.private_values();
+            if private.contains_in(&raw_owned) || !snippets.lookup(&raw_owned, &hira).is_empty() {
+                return;
+            }
+            private.clear_sensitive_fields(&mut ctx_owned);
+            let profile_snippet = profiler.format_for_prompt(&private, &raw_owned);
+            let (reading, suffix) = split_punctuation(&hira);
+            if let Ok((mut res, elapsed)) = llm.convert_segmented(
+                "prefetch",
+                &ctx_owned,
+                split_punctuation(&raw_owned).0,
+                reading,
+                &profile_snippet,
+            ) {
+                Self::normalize_model_result(&lexicon, reading, suffix, &mut res);
+                if !res.clauses.is_empty() {
+                    println!(
+                        "[PREFETCH ready] raw=\"{raw_owned}\" -> {:?} ({} ms)",
+                        res.clauses,
+                        elapsed.as_millis()
+                    );
+                    if let Ok(mut cache) = cache_arc.lock() {
+                        if cache.len() >= 512 {
+                            cache.clear();
+                        }
+                        cache.insert(key, (res.clauses, res.extra_candidates));
+                    }
+                }
+            }
+        };
+        if at_boundary {
+            self.start_interactive(prefetch);
+        } else {
+            std::thread::spawn(prefetch);
+        }
+    }
+
+    pub(super) fn clear_live_cache(&self, session_id: u64) {
+        if let Ok(mut cache) = self.live_cache.lock() {
+            cache.remove(&session_id);
+        }
+    }
+
+    /// Returns `true` if `kana` ends on a safe Japanese clause/particle boundary where
+    /// `zenz` won't over-predict the next syllable of an unfinished word (preventing bugs
+    /// like `de-tabunnse` -> `データ分析` + `ki` -> `データ分析き`).
+    pub(super) fn is_safe_live_boundary(kana: &str) -> bool {
+        let Some(last) = kana.chars().last() else {
+            return false;
+        };
+        if matches!(last, '!' | '?' | '！' | '？' | '。' | '、')
+            || kana.ends_with("です")
+            || kana.ends_with("ます")
+            || kana.ends_with("した")
+        {
+            return true;
+        }
+        // Require at least 4 kana before triggering on single-char particles so short
+        // mid-word prefixes like "たの"(tanoshii), "とも"(tomodachi), or "なが"(nagai)
+        // do not fire live conversion mid-word and conflict with rapid typing.
+        kana.chars().count() >= 4
+            && matches!(
+                last,
+                'は' | 'が' | 'を' | 'に' | 'で' | 'の' | 'と' | 'も' | 'へ'
+            )
+    }
+
+    pub(super) fn is_complete_live_result(kana: &str, converted: &str) -> bool {
+        let length = kana.chars().count();
+        let conv_len = converted.chars().count();
+        if converted.is_empty() || (length >= 6 && conv_len * 3 < length) {
+            return false;
+        }
+        // Reject ahead-of-caret AI over-prediction / hallucinated suffixes that would
+        // conflict with the user's ongoing typing.
+        if conv_len > length + 1 {
+            return false;
+        }
+        let (_, suffix) = split_punctuation(kana);
+        if !suffix.is_empty() {
+            return split_punctuation(converted).1 == suffix;
+        }
+        // Reject invented sentence-ending punctuation that the user has not typed.
+        if !split_punctuation(converted).1.is_empty() {
+            return false;
+        }
+        // A prediction past the typed boundary would overlap the next keystrokes.
+        if Self::is_safe_live_boundary(kana) {
+            return kana.chars().last() == converted.chars().last();
+        }
+        true
+    }
+
+    pub(super) fn render_live_display(
+        &self,
+        session_id: u64,
+        raw: &str,
+        generation: u64,
+        context: &ContextSnapshot,
+    ) -> String {
+        let preview = smart_live_preview(raw);
+        if let Some(learned) = self
+            .profiler
+            .live_preview(raw, &self.snippets.private_values())
+        {
+            if self.live_convert_enabled {
+                if let Ok(cache) = self.live_cache.lock() {
+                    if let Some(entry) = cache.get(&session_id) {
+                        if entry.generation == generation
+                            && entry.raw_prefix == raw
+                            && entry.converted_prefix.starts_with(
+                                learned.trim_end_matches(|c: char| !c.is_ascii_alphabetic()),
+                            )
+                        {
+                            return entry.converted_prefix.clone();
+                        }
+                    }
+                }
+            }
+            return learned;
+        }
+        // Never apply Japanese live kanji conversion to English/code input
+        if preview == raw {
+            return preview;
+        }
+        if self.live_convert_enabled {
+            let key = Self::cache_key(context, raw);
+            let prefetched = self
+                .conversion_cache
+                .try_lock()
+                .ok()
+                .and_then(|cache| cache.get(&key).map(|(segments, _)| segments.concat()));
+            if let Some(text) = prefetched {
+                let hira = romaji_to_hiragana(raw);
+                if Self::is_complete_live_result(&hira, &text)
+                    && self.snippets.lookup(raw, &hira).is_empty()
+                    && !self.snippets.private_values().contains_in(raw)
+                {
+                    return text;
+                }
+            }
+        }
+        if let Ok(cache) = self.live_cache.lock() {
+            if let Some(entry) = cache.get(&session_id) {
+                if entry.generation == generation && !entry.raw_prefix.is_empty() {
+                    if entry.raw_prefix == raw {
+                        return entry.converted_prefix.clone();
+                    }
+                    // Only stitch a prefix with a new tail if the prefix ended at a safe
+                    // clause/particle boundary so mid-word predictions never duplicate syllables.
+                    let prefix_kana = smart_live_preview(&entry.raw_prefix);
+                    if raw.starts_with(&entry.raw_prefix)
+                        && Self::is_safe_live_boundary(&prefix_kana)
+                    {
+                        // Keep the full input's Japanese/English classification for the tail.
+                        if let Some(tail) = preview.strip_prefix(&prefix_kana) {
+                            return format!("{}{}", entry.converted_prefix, tail);
+                        }
+                    }
+                }
+            }
+        }
+        preview
+    }
+
+    /// Spawns a non-blocking background `zenz-v3.2-small` (~35-50ms) live kanji conversion
+    /// ONLY at safe Japanese clause/particle boundaries so mid-word typing never triggers
+    /// ahead-of-caret completion bugs like `データ分析き`.
+    pub(super) fn maybe_spawn_live_convert(
+        &self,
+        session_id: u64,
+        raw: &str,
+        generation: u64,
+        context: &ContextSnapshot,
+    ) {
+        if !self.live_convert_enabled || raw.len() < 4 {
+            return;
+        }
+
+        let private = self.snippets.private_values();
+        let learned = self.profiler.live_preview(raw, &private);
+        if learned.is_none() && smart_live_preview(raw) == raw {
+            return;
+        }
+        let hira = romaji_to_hiragana(raw);
+        if !Self::is_safe_live_boundary(&hira)
+            || !self.snippets.lookup(raw, &hira).is_empty()
+            || private.contains_in(raw)
+        {
+            return;
+        }
+        let split = if learned.is_some() {
+            split_learned_punctuation
+        } else {
+            split_punctuation
+        };
+        let hira = learned.unwrap_or(hira);
+        let tail_start = hira
+            .rfind(|c: char| c.is_ascii_alphabetic())
+            .map_or(0, |index| index + 1);
+        let kata = hiragana_to_katakana(split(&hira[tail_start..]).0);
+        if kata.is_empty() {
+            return;
+        }
+
+        // Skip if we already have this exact prefix cached
+        if let Ok(cache) = self.live_cache.lock() {
+            if let Some(entry) = cache.get(&session_id) {
+                if entry.generation == generation && entry.raw_prefix == raw {
+                    return;
+                }
+            }
+        }
+
+        let llm = self.llm.clone();
+        let cache = self.live_cache.clone();
+        let raw_owned = raw.to_string();
+        // handle_key_down has already filtered sensitive context fields.
+        let ctx = ContextSnapshot {
+            left_context: context.left_context.clone(),
+            ..ContextSnapshot::default()
+        };
+        std::thread::spawn(move || {
+            if let Some((converted, _elapsed)) = llm.convert_zenz("live_zenz", &ctx, &kata) {
+                let (prefix, tail) = hira.split_at(tail_start);
+                let converted = restore_punctuation(&converted, split(tail).1);
+                // Truncation guard: reject suspiciously short outputs (< 30% of kana length)
+                // so a truncated live conversion can never hide the tail of a long sentence.
+                if !Self::is_complete_live_result(tail, &converted) {
+                    return;
+                }
+                if let Ok(mut map) = cache.lock() {
+                    let should_update = match map.get(&session_id) {
+                        Some(existing) if existing.generation > generation => false,
+                        Some(existing)
+                            if existing.generation == generation
+                                && existing.raw_prefix.len() > raw_owned.len() =>
+                        {
+                            false
+                        }
+                        _ => true,
+                    };
+                    if should_update {
+                        map.insert(
+                            session_id,
+                            LiveCacheEntry {
+                                raw_prefix: raw_owned,
+                                converted_prefix: format!("{prefix}{converted}"),
+                                generation,
+                            },
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+}

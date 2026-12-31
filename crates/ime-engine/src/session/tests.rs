@@ -1,0 +1,1356 @@
+use std::time::Duration;
+
+use protocol::CaretRect;
+
+use super::*;
+use super::state::{ClauseState, LiveCacheEntry};
+use crate::romaji::{hiragana_to_katakana, romaji_to_hiragana};
+use crate::llm::LlmConfig;
+use std::fs;
+use tempfile::TempDir;
+
+fn isolated_core(config: LlmConfig, snippets: &str) -> (TempDir, EngineCore) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("snippets.json"), snippets).unwrap();
+    let core = EngineCore::new(
+        Arc::new(LlmClient::new(config)),
+        Arc::new(UserProfiler::load_from(path.join("profile.json"))),
+        Arc::new(PersonalSnippets::load_from(path.join("snippets.json"))),
+        Arc::new(TrainingLogger::new(path.join("train.jsonl"))),
+        Arc::new(StructuredStorage::open_at(path.join("test.db")).unwrap()),
+        Lexicon::default(),
+        CandidateUiHandle::spawn(),
+    );
+    (dir, core)
+}
+
+const PRIVATE: &str = "test-only@example.invalid";
+
+fn offline_core() -> (TempDir, EngineCore, tiny_http::Server) {
+    mock_core(false)
+}
+
+fn mock_core(live: bool) -> (TempDir, EngineCore, tiny_http::Server) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let config = LlmConfig {
+        endpoint_url: format!("http://{}/api/chat", server.server_addr()),
+        model: "test".into(),
+        zenz_url: live.then(|| format!("http://{}/zenz", server.server_addr())),
+        api_key: None,
+        timeout_ms: 2000,
+    };
+    let snippets = serde_json::json!({"snippets": {"めーる": [PRIVATE], "egao": ["😀"]}});
+    let (dir, mut core) = isolated_core(config, &snippets.to_string());
+    // Disable background network activity. Only explicit conversions contact the mock.
+    core.live_convert_enabled = live;
+    assert!(core.llm.try_claim_preload());
+    (dir, core, server)
+}
+
+fn send_str(core: &EngineCore, sid: u64, s: &str) {
+    for ch in s.chars() {
+        let vk = ch.to_ascii_uppercase() as u16;
+        core.handle(EngineRequest::KeyDown {
+            session_id: sid,
+            vkey: vk,
+            ch: (ch != ' ').then_some(ch),
+            shift: ch == ' ',
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot::default(),
+        });
+    }
+}
+
+fn send_vk(core: &EngineCore, sid: u64, vkey: u16) -> EngineResponse {
+    core.handle(EngineRequest::KeyDown {
+        session_id: sid,
+        vkey,
+        ch: None,
+        shift: false,
+        ctrl: false,
+        alt: false,
+        context: ContextSnapshot::default(),
+    })
+}
+
+#[test]
+fn space_reuses_prefetch_with_preceding_text() {
+    let (_dir, core, server) = offline_core();
+    let raw = "kyouhaiitenkidesu";
+    send_str(&core, 1, raw);
+    let context = ContextSnapshot {
+        left_context: "昨日は雨でした。".into(),
+        ..ContextSnapshot::default()
+    };
+    let key = EngineCore::cache_key(&ContextSnapshot::default(), raw);
+    core.conversion_cache
+        .lock()
+        .unwrap()
+        .insert(key, (vec!["今日は".into(), "いい天気です".into()], vec![]));
+    let response = core.handle(EngineRequest::KeyDown {
+        session_id: 1,
+        vkey: VK_SPACE,
+        ch: None,
+        shift: false,
+        ctrl: false,
+        alt: false,
+        context,
+    });
+    assert_eq!(display(response), "今日はいい天気です");
+    assert!(server.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn space_keeps_live_conversion_when_both_services_time_out() {
+    let (_dir, core, server) = mock_core(true);
+    let raw = "kyouhaiitenkidesu";
+    let converted = "今日はいい天気です";
+    let mut state = SessionState::default();
+    state.raw_buffer = raw.into();
+    state.live_gen = 1;
+    core.sessions.lock().unwrap().insert(1, state);
+    core.live_cache.lock().unwrap().insert(
+        1,
+        LiveCacheEntry {
+            raw_prefix: raw.into(),
+            converted_prefix: converted.into(),
+            generation: 1,
+        },
+    );
+    let response = send_vk(&core, 1, VK_SPACE);
+    assert_eq!(display(response), converted);
+    assert!(server.try_recv().unwrap().is_some());
+    assert!(server.try_recv().unwrap().is_some());
+}
+
+#[test]
+fn english_fallback_preserves_preview_without_partial_kana() {
+    let (_dir, core, _server) = offline_core();
+    let context = ContextSnapshot::default();
+    for (raw, expected) in [
+        ("Classno", "Classの"),
+        ("creative", "creative"),
+        ("Slackde", "Slackで"),
+        ("Discordde", "Discordで"),
+        ("PCno", "PCの"),
+    ] {
+        core.conversion_cache
+            .lock()
+            .unwrap()
+            .insert(EngineCore::cache_key(&context, raw), (vec![], vec![]));
+        let clauses = core.build_initial_clauses(&context, raw, false, None);
+        let candidates = &clauses[0].candidates;
+        assert_eq!(candidates[0].text, expected, "{raw}");
+        assert!(candidates.iter().any(|c| c.text == raw));
+        let hira = romaji_to_hiragana(raw);
+        let kata = hiragana_to_katakana(&hira);
+        assert!(candidates
+            .iter()
+            .all(|c| c.text == expected || (c.text != hira && c.text != kata)));
+    }
+}
+
+#[test]
+fn punctuation_conversion_is_local_and_commits_before_next_symbol() {
+    let (_dir, core, server) = offline_core();
+    for (raw, wide, emoji) in [
+        ("!", "！", "❗"),
+        ("!!", "！！", "‼️"),
+        ("?", "？", "❓"),
+        ("!?", "！？", "⁉️"),
+    ] {
+        send_str(&core, 1, raw);
+        assert_eq!(display(send_vk(&core, 1, VK_SPACE)), wide);
+        let response = core.handle(EngineRequest::KeyDown {
+            session_id: 1,
+            vkey: 0x31,
+            ch: Some('!'),
+            shift: true,
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot::default(),
+        });
+        assert!(
+            matches!(response, EngineResponse::CommitAndStart { commit_text, next_display_text }
+            if commit_text == wide && next_display_text == "！")
+        );
+        send_vk(&core, 1, VK_RETURN);
+        let clauses =
+            core.build_initial_clauses(&ContextSnapshot::default(), wide, false, None);
+        assert_eq!(clauses[0].candidates[1].text, raw);
+        assert_eq!(clauses[0].candidates[2].text, emoji);
+    }
+    assert!(server.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn model_results_preserve_exact_trailing_punctuation() {
+    for (raw, suffix) in [
+        ("arigatou!", "！"),
+        ("sugoi!!", "！！"),
+        ("OK!", "！"),
+        ("test!?", "！？"),
+    ] {
+        let kana = romaji_to_hiragana(raw);
+        assert_eq!(split_punctuation(&kana).1, suffix);
+        let mut clauses = vec!["前".into(), "後?".into(), "！".into()];
+        let mut extras = vec!["候補".into()];
+        EngineCore::restore_model_suffix(&mut clauses, &mut extras, suffix);
+        assert_eq!(clauses.concat(), format!("前後{suffix}"));
+        assert_eq!(extras[0], format!("候補{suffix}"));
+        assert!(EngineCore::is_complete_live_result(
+            &kana,
+            &clauses.concat()
+        ));
+        assert!(!EngineCore::is_complete_live_result(&kana, "前後"));
+        assert!(!EngineCore::is_complete_live_result(
+            &kana,
+            &format!("前後！{suffix}")
+        ));
+    }
+}
+
+#[test]
+fn learned_english_survives_space_conversion() {
+    let (_dir, core, server) = mock_core(true);
+    for _ in 0..2 {
+        core.profiler.record_commit(1, "issue", "Issue");
+        core.profiler.record_commit(1, "gmail", "Gmail");
+    }
+    let worker = std::thread::spawn(move || {
+        let mut models = 0;
+        for text in [
+            "調査して",
+            "にできるなら",
+            "に返信が来ているので確認してください",
+            "に返信が来ているので確認してください",
+        ] {
+            let req = loop {
+                let req = server
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap();
+                if req.url() != "/api/chat" {
+                    break req;
+                }
+                models += 1;
+                req.respond(tiny_http::Response::from_string(
+                    r#"{"message":{"content":"誤変換|です"}}"#,
+                ))
+                .unwrap();
+            };
+            assert_eq!(req.url(), "/zenz");
+            req.respond(tiny_http::Response::from_string(
+                serde_json::json!({"choices":[{"text":text}]}).to_string(),
+            ))
+            .unwrap();
+        }
+        assert_eq!(models, 2);
+    });
+    let context = ContextSnapshot::default();
+    for (raw, expected) in [
+        ("chousasiteissuenidekirunara", "調査してIssueにできるなら"),
+        (
+            "gmailnihennshingakiteirunodekakuninnshitekudasai.",
+            "Gmailに返信が来ているので確認してください。",
+        ),
+    ] {
+        let clauses = core.build_initial_clauses(&context, raw, false, None);
+        assert_eq!(clauses[0].current_text(), expected);
+    }
+    let raw = "gmailnihennshingakiteirunodekakuninnshitekudasai.";
+    core.maybe_spawn_live_convert(1, raw, 1, &context);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while core.live_cache.lock().unwrap().get(&1).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        core.render_live_display(1, raw, 1, &context),
+        "Gmailに返信が来ているので確認してください。"
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn learned_english_reuses_segmented_prefetch() {
+    let (_dir, core, server) = mock_core(true);
+    for _ in 0..2 {
+        core.profiler.record_commit(1, "gmail", "Gmail");
+    }
+    let raw = "gmailnihennshingakiteirunodekakuninnshitekudasai.";
+    let context = ContextSnapshot::default();
+    core.conversion_cache.lock().unwrap().insert(
+        EngineCore::cache_key(&context, raw),
+        (
+            vec![
+                "Gmailに".into(),
+                "返信が来ているので".into(),
+                "確認してください。".into(),
+            ],
+            vec![],
+        ),
+    );
+    let clauses = core.build_initial_clauses(&context, raw, false, None);
+    assert_eq!(clauses.len(), 3);
+    assert_eq!(clauses[0].current_text(), "Gmailに");
+    assert!(server.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn fast_zenz_does_not_preempt_segmented_sentence() {
+    let (_dir, core, server) = mock_core(true);
+    let worker = std::thread::spawn(move || {
+        let mut model = None;
+        for _ in 0..2 {
+            let req = server
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap();
+            if req.url() == "/zenz" {
+                req.respond(tiny_http::Response::from_string(
+                    r#"{"choices":[{"text":"今日は晴れ"}]}"#,
+                ))
+                .unwrap();
+            } else {
+                model = Some(req);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        model
+            .unwrap()
+            .respond(tiny_http::Response::from_string(
+                r#"{"message":{"content":"今日は|晴れ"}}"#,
+            ))
+            .unwrap();
+    });
+    let clauses =
+        core.build_initial_clauses(&ContextSnapshot::default(), "kyouhahare", false, None);
+    worker.join().unwrap();
+    assert_eq!(clauses.len(), 2);
+}
+
+#[test]
+fn uppercase_live_prefix_keeps_tail() {
+    let (_dir, mut core, _) = offline_core();
+    core.live_convert_enabled = true;
+    core.live_cache.lock().unwrap().insert(
+        1,
+        LiveCacheEntry {
+            raw_prefix: "PCdeha".into(),
+            converted_prefix: "PCでは".into(),
+            generation: 1,
+        },
+    );
+    assert_eq!(
+        core.render_live_display(1, "PCdehakorewo", 1, &ContextSnapshot::default()),
+        "PCではこれを"
+    );
+}
+
+#[test]
+fn mixed_ascii_waits_for_slow_segmented_conversion() {
+    let (_dir, core, server) = mock_core(true);
+    let worker = std::thread::spawn(move || {
+        let req = server
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.url(), "/api/chat");
+        std::thread::sleep(Duration::from_millis(450));
+        req.respond(tiny_http::Response::from_string(
+            r#"{"message":{"content":"Gmailに|返信が|来ているので|確認してください。"}}"#,
+        ))
+        .unwrap();
+    });
+    let clauses = core.build_initial_clauses(
+        &ContextSnapshot::default(),
+        "gmailnihennshingakiteirunodekakuninnshitekudasai.",
+        false,
+        None,
+    );
+    worker.join().unwrap();
+    assert_eq!(
+        clauses
+            .iter()
+            .map(ClauseState::current_text)
+            .collect::<Vec<_>>(),
+        ["Gmailに", "返信が", "来ているので", "確認してください。"]
+    );
+}
+
+#[test]
+fn mixed_ascii_live_converts_only_japanese_tail() {
+    let (_dir, core, server) = mock_core(true);
+    let raw = "gmailnihennshinga";
+    let context = ContextSnapshot::default();
+    core.maybe_spawn_live_convert(1, raw, 1, &context);
+    let mut req = server
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(req.url(), "/zenz");
+    let body: serde_json::Value = serde_json::from_reader(req.as_reader()).unwrap();
+    assert_eq!(body["prompt"], "\u{EE00}ニヘンシンガ\u{EE01}");
+    req.respond(tiny_http::Response::from_string(
+        r#"{"choices":[{"text":"に返信が"}]}"#,
+    ))
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while core.live_cache.lock().unwrap().get(&1).is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        core.render_live_display(1, raw, 1, &context),
+        "gまいlに返信が"
+    );
+}
+
+#[test]
+fn live_zenz_receives_only_filtered_left_context() {
+    let (_dir, core, server) = mock_core(true);
+    for (sid, left, expected) in [(1, "昨日", "昨日"), (2, PRIVATE, "")] {
+        send_str(&core, sid, "kyouh");
+        core.handle(EngineRequest::KeyDown {
+            session_id: sid,
+            vkey: 65,
+            ch: Some('a'),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot {
+                left_context: left.into(),
+                ..ContextSnapshot::default()
+            },
+        });
+        let mut req = server
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.url(), "/zenz");
+        let body: serde_json::Value = serde_json::from_reader(req.as_reader()).unwrap();
+        req.respond(tiny_http::Response::from_string(
+            r#"{"choices":[{"text":"今日は"}]}"#,
+        ))
+        .unwrap();
+        let prompt = body["prompt"].as_str().unwrap();
+        assert!(!prompt.contains(PRIVATE));
+        assert_eq!(
+            prompt
+                .split('\u{EE00}')
+                .next()
+                .unwrap()
+                .trim_start_matches('\u{EE02}'),
+            expected
+        );
+    }
+}
+
+#[test]
+fn live_display_uses_active_learned_english_at_particle_boundaries() {
+    let (_dir, core, _server) = offline_core();
+    let render = |raw| core.render_live_display(1, raw, 1, &ContextSnapshot::default());
+    core.profiler.record_commit(1, "issue", "Issue");
+    assert_eq!(render("issue"), "いっすえ");
+    core.profiler.record_commit(1, "issue", "Issue");
+    assert_eq!(render("issue"), "Issue");
+    assert_eq!(render("issuewo"), "Issueを");
+    assert_eq!(render("issuewodasu"), "Issueをだす");
+    assert_eq!(
+        render("chousasiteissuenidekirunara"),
+        "ちょうさしてIssueにできるなら"
+    );
+    assert_eq!(render("kissueni"), "きっすえに");
+    assert_eq!(render("issueka"), "いっすえか");
+    assert!(core.profiler.delete_entry("issue", "Issue"));
+    assert_eq!(render("issuewo"), "いっすえを");
+}
+
+#[test]
+fn live_display_preserves_continuous_input_after_converted_prefix() {
+    let (_dir, mut core, _server) = offline_core();
+    core.live_convert_enabled = true;
+    let ctx = ContextSnapshot::default();
+    let raw = "kyouha";
+    let predicted = "今日はいい";
+    assert!(!EngineCore::is_complete_live_result("きょうは", predicted));
+    core.conversion_cache.lock().unwrap().insert(
+        EngineCore::cache_key(&ctx, raw),
+        (vec![predicted.into()], vec![]),
+    );
+    assert_eq!(core.render_live_display(1, raw, 1, &ctx), "きょうは");
+
+    core.live_cache.lock().unwrap().insert(
+        1,
+        LiveCacheEntry {
+            raw_prefix: raw.into(),
+            converted_prefix: "今日は".into(),
+            generation: 1,
+        },
+    );
+    assert_eq!(
+        core.render_live_display(1, "kyouhaii", 1, &ctx),
+        "今日はいい"
+    );
+    assert_eq!(
+        core.render_live_display(1, "kyouhaiikt", 1, &ctx),
+        "今日はいいkt"
+    );
+}
+
+#[test]
+fn live_display_prefers_matching_prefetch_and_preserves_guards() {
+    let (_dir, mut core, _server) = offline_core();
+    core.live_convert_enabled = true;
+    let ctx = ContextSnapshot::default();
+    let raw = "kyouhaiitenkidesu";
+    core.live_cache.lock().unwrap().insert(
+        1,
+        LiveCacheEntry {
+            raw_prefix: raw.into(),
+            converted_prefix: "今日はいい天気です".into(),
+            generation: 1,
+        },
+    );
+    let insert = |input: &str, segments: Vec<String>| {
+        core.conversion_cache
+            .lock()
+            .unwrap()
+            .insert(EngineCore::cache_key(&ctx, input), (segments, vec![]));
+    };
+    let render = |input: &str| core.render_live_display(1, input, 1, &ctx);
+    insert(raw, vec!["今日は".into(), "良い天気です".into()]);
+    assert_eq!(render(raw), "今日は良い天気です");
+    assert_eq!(render("kyouha"), "きょうは");
+    insert(raw, vec!["今".into()]);
+    assert_eq!(render(raw), "今日はいい天気です");
+    insert("docker", vec!["変換".into()]);
+    assert_eq!(render("docker"), "docker");
+}
+
+#[test]
+fn shift_space_handles_fullwidth_and_raw_space() {
+    let (_dir, core, _server) = offline_core();
+
+    // 1. Empty buffer + Shift+Space -> Full-width space (　)
+    let r_fw = core.handle(EngineRequest::KeyDown {
+        session_id: 900,
+        vkey: VK_SPACE,
+        ch: None,
+        shift: true,
+        ctrl: false,
+        alt: false,
+        context: ContextSnapshot::default(),
+    });
+    assert!(matches!(r_fw, EngineResponse::Commit { ref text } if text == "\u{3000}"));
+
+    // 2. Empty buffer + plain Space -> PassThrough (half-width space)
+    let r_hw = core.handle(EngineRequest::KeyDown {
+        session_id: 900,
+        vkey: VK_SPACE,
+        ch: None,
+        shift: false,
+        ctrl: false,
+        alt: false,
+        context: ContextSnapshot::default(),
+    });
+    assert!(matches!(r_hw, EngineResponse::PassThrough));
+
+    // 3. Typing "docker" + Shift+Space -> "docker " without triggering AI conversion
+    send_str(&core, 900, "docker");
+    let r_raw = core.handle(EngineRequest::KeyDown {
+        session_id: 900,
+        vkey: VK_SPACE,
+        ch: None,
+        shift: true,
+        ctrl: false,
+        alt: false,
+        context: ContextSnapshot::default(),
+    });
+    assert!(
+        matches!(r_raw, EngineResponse::UpdateComposition { ref display_text, .. } if display_text == "docker ")
+    );
+}
+
+fn display(response: EngineResponse) -> String {
+    match response {
+        EngineResponse::UpdateComposition { display_text, .. } => display_text,
+        other => panic!("expected composition, got {other:?}"),
+    }
+}
+
+#[test]
+fn escape_backspace_and_focus_are_session_local() {
+    let (_dir, core, _server) = offline_core();
+    send_str(&core, 1, "kana");
+    send_str(&core, 2, "egao");
+    assert_eq!(display(send_vk(&core, 1, VK_BACK)), "か");
+    assert_eq!(display(send_vk(&core, 2, VK_SPACE)), "😀");
+    assert_eq!(display(send_vk(&core, 2, VK_ESCAPE)), "えがお");
+    assert!(matches!(
+        send_vk(&core, 2, VK_ESCAPE),
+        EngineResponse::Cancel
+    ));
+    assert!(matches!(
+        send_vk(&core, 2, VK_RETURN),
+        EngineResponse::PassThrough
+    ));
+    assert!(
+        matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "か")
+    );
+    core.handle(EngineRequest::FocusChanged {
+        session_id: 1,
+        focused: false,
+    });
+    assert!(matches!(
+        core.handle(EngineRequest::UndoLastCommit { session_id: 1 }),
+        EngineResponse::PassThrough
+    ));
+}
+
+#[test]
+fn initial_conversion_clears_missing_caret() {
+    let (_dir, core, _server) = offline_core();
+    send_str(&core, 1, "ka");
+    core.sessions
+        .lock()
+        .unwrap()
+        .get_mut(&1)
+        .unwrap()
+        .caret_rect = Some(CaretRect {
+        left: -800,
+        top: 100,
+        right: -799,
+        bottom: 120,
+    });
+    send_vk(&core, 1, VK_SPACE);
+    assert!(core.sessions.lock().unwrap()[&1].caret_rect.is_none());
+}
+
+#[test]
+fn ctrl_and_alt_shortcuts_do_not_change_the_composition() {
+    let (_dir, core, _server) = offline_core();
+    send_str(&core, 1, "ka");
+    for (ctrl, alt) in [(true, false), (false, true)] {
+        let response = core.handle(EngineRequest::KeyDown {
+            session_id: 1,
+            vkey: 65,
+            ch: Some('a'),
+            shift: false,
+            ctrl,
+            alt,
+            context: ContextSnapshot::default(),
+        });
+        assert!(matches!(response, EngineResponse::PassThrough));
+    }
+    assert!(
+        matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "か")
+    );
+}
+
+#[test]
+fn undo_uses_utf16_and_can_only_be_consumed_once() {
+    let (_dir, core, _server) = offline_core();
+    send_str(&core, 1, "egao");
+    send_vk(&core, 1, VK_SPACE);
+    assert!(
+        matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "😀")
+    );
+    let undo = EngineRequest::UndoLastCommit { session_id: 1 };
+    assert!(
+        matches!(core.handle(undo.clone()), EngineResponse::UndoCommit {
+        delete_utf16_len: 2, restore_display
+    } if restore_display == "えがお")
+    );
+    assert!(matches!(core.handle(undo), EngineResponse::PassThrough));
+}
+
+#[test]
+fn private_commits_and_rejected_snippets_never_train() {
+    let (dir, core, server) = offline_core();
+    for key in [VK_RETURN, 0x31, 0x32] {
+        send_str(&core, 1, "me-ru");
+        assert_eq!(display(send_vk(&core, 1, VK_SPACE)), PRIVATE);
+        let expected = if key == 0x32 { "めーる" } else { PRIVATE };
+        assert!(
+            matches!(send_vk(&core, 1, key), EngineResponse::Commit { text } if text == expected)
+        );
+    }
+    send_str(&core, 1, "me-ru");
+    send_vk(&core, 1, VK_SPACE);
+    let auto = core.handle(EngineRequest::KeyDown {
+        session_id: 1,
+        vkey: 65,
+        ch: Some('a'),
+        shift: false,
+        ctrl: false,
+        alt: false,
+        context: ContextSnapshot::default(),
+    });
+    assert!(
+        matches!(auto, EngineResponse::CommitAndStart { commit_text, .. } if commit_text == PRIVATE)
+    );
+    assert!(!dir.path().join("profile.json").exists());
+    assert!(!dir.path().join("train.jsonl").exists());
+    assert_eq!(
+        core.storage
+            .export_sft_jsonl(&dir.path().join("sft"))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        core.storage
+            .export_dpo_jsonl(&dir.path().join("dpo"))
+            .unwrap(),
+        0
+    );
+    assert!(server.try_recv().unwrap().is_none());
+}
+
+// Observe the actual HTTP request, including system prompt and context, before replying.
+fn reply_once(
+    server: tiny_http::Server,
+    reply: &'static str,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut req = server
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.url(), "/api/chat");
+        let mut request = String::new();
+        req.as_reader().read_to_string(&mut request).unwrap();
+        let body = serde_json::json!({"message":{"content":reply}});
+        req.respond(tiny_http::Response::from_string(body.to_string()))
+            .unwrap();
+        request
+    })
+}
+
+#[test]
+fn legacy_profile_and_context_are_filtered_before_http_and_storage() {
+    let (dir, core, server) = offline_core();
+    core.profiler.record_commit(1, "me-ru", PRIVATE);
+    core.profiler.record_commit(1, "work", "仕事");
+    core.profiler
+        .record_commit(1, "comit", r#"app="OldEditor" commit"#);
+    let reply = reply_once(
+        server,
+        "app=\"TextEdit\" commit\nコミット|app=\"TextEdit\" commit",
+    );
+    send_str(&core, 1, "comit");
+    let result = core.handle(EngineRequest::KeyDown {
+        session_id: 1,
+        vkey: VK_SPACE,
+        ch: None,
+        shift: false,
+        ctrl: false,
+        alt: false,
+        context: ContextSnapshot {
+            app_name: Some("TextEdit".into()),
+            left_context: format!("連絡先 {PRIVATE} です"),
+            window_title: Some(format!("下書き {PRIVATE}")),
+            caret_rect: None,
+        },
+    });
+    let body = reply.join().unwrap();
+    assert!(!body.contains(PRIVATE) && !body.contains("OldEditor"));
+    assert!(body.contains("仕事") && body.contains("TextEdit"));
+    assert!(
+        matches!(result, EngineResponse::UpdateComposition {display_text, candidates, ..}
+        if display_text == "commit" && candidates.iter().all(|c| !c.text.contains("TextEdit")))
+    );
+    send_vk(&core, 1, 0x32);
+    let path = dir.path();
+    assert_eq!(core.storage.export_sft_jsonl(&path.join("sft")).unwrap(), 1);
+    assert_eq!(core.storage.export_dpo_jsonl(&path.join("dpo")).unwrap(), 1);
+    for file in ["train.jsonl", "sft", "dpo"] {
+        let contents = fs::read_to_string(path.join(file)).unwrap();
+        assert!(!contents.contains(PRIVATE));
+        assert!(contents.contains("コミット"));
+    }
+}
+
+#[test]
+fn tab_splits_unlisted_names_and_learns_the_full_selection() {
+    let (_dir, mut core, server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data(
+        "はな\tgiven\t華\t花\nやまだ\tsurname\t山田\t山多\n".into(),
+    ));
+    send_str(&core, 1, "yamadahana");
+    assert_eq!(display(send_vk(&core, 1, VK_TAB)), "山田華");
+    assert_eq!(display(send_vk(&core, 1, 0x32)), "山多華");
+    assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "山多花");
+    assert!(
+        matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "山多花")
+    );
+    assert!(server.try_recv().unwrap().is_none());
+    let reply = reply_once(server, "山田|花");
+    send_str(&core, 1, "yamadahana");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "山多花");
+    reply.join().unwrap();
+}
+
+#[test]
+fn full_person_matches_survive_model_segmentation() {
+    let (_dir, mut core, server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data(
+        "なつめそうせき\tperson\t夏目漱石".into(),
+    ));
+    let reply = reply_once(server, "夏目|そうせき");
+    send_str(&core, 1, "natsumesouseki");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "夏目漱石");
+    assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "夏目そうせき");
+    reply.join().unwrap();
+}
+
+#[test]
+fn first_line_homophones_form_one_clause_in_model_order() {
+    let (_dir, mut core, server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data("はし\tword\t箸\t橋\t端".into()));
+    let reply = reply_once(server, "橋|端|端|橋\n箸|端");
+    send_str(&core, 1, "hashi");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "橋");
+    assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "端");
+    assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "箸");
+    reply.join().unwrap();
+}
+
+#[test]
+fn partial_dictionary_match_preserves_segmentation() {
+    let (_dir, mut core, server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data("はし\tword\t橋\t端".into()));
+    let reply = reply_once(server, "橋|を渡る");
+    let clauses = core.build_initial_clauses(&ContextSnapshot::default(), "hashi", false, None);
+    assert_eq!(clauses.len(), 2);
+    assert_eq!(clauses[0].current_text(), "橋");
+    assert_eq!(clauses[1].current_text(), "を渡る");
+    reply.join().unwrap();
+}
+
+#[test]
+fn dictionary_augments_model_without_duplicates() {
+    let (_dir, mut core, server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data(
+        "こうかい\tword\t公開\t航海\t後悔".into(),
+    ));
+    let reply = reply_once(server, "公開");
+    send_str(&core, 1, "koukai");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "公開");
+    assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "航海");
+    assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "後悔");
+    reply.join().unwrap();
+}
+
+#[test]
+fn numbered_selection_uses_current_page_after_wrapping() {
+    let (_dir, mut core, _server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data(
+        "あい\tgiven\t愛\t藍\t亜衣\t亜依\t愛衣\t愛依\t愛唯\t亜伊\t愛伊".into(),
+    ));
+    send_str(&core, 1, "ai");
+    assert_eq!(display(send_vk(&core, 1, VK_TAB)), "愛");
+    assert_eq!(display(send_vk(&core, 1, VK_UP)), "愛伊");
+    assert!(
+        matches!(send_vk(&core, 1, 0x31), EngineResponse::Commit { text } if text == "亜伊")
+    );
+}
+
+#[test]
+fn slow_model_preserves_zenz_selection_and_caches_late_result() {
+    let (_dir, mut core, server) = mock_core(true);
+    core.live_convert_enabled = false;
+    send_str(&core, 1, "kanji");
+    let (release, wait) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut model = None;
+        for _ in 0..2 {
+            let req = server
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap();
+            if req.url() == "/zenz" {
+                req.respond(tiny_http::Response::from_string(
+                    r#"{"choices":[{"text":"??"}]}"#,
+                ))
+                .unwrap();
+            } else {
+                model = Some(req);
+            }
+        }
+        wait.recv_timeout(Duration::from_secs(1)).unwrap();
+        model
+            .unwrap()
+            .respond(tiny_http::Response::from_string(
+                r#"{"message":{"content":"??"}}"#,
+            ))
+            .unwrap();
+    });
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "??");
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    let key = EngineCore::cache_key(&ContextSnapshot::default(), "kanji");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !core.conversion_cache.lock().unwrap().contains_key(&key) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(core.sessions.lock().unwrap()[&1].full_display_text(), "??");
+    send_str(&core, 2, "kanji");
+    assert_eq!(display(send_vk(&core, 2, VK_SPACE)), "??");
+}
+
+#[test]
+fn slow_alternatives_cycle_local_candidates_before_late_model_result() {
+    let (_dir, mut core, server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data("???\tword\t??\t??\n".into()));
+    let (release, wait) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let first = server
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        first
+            .respond(tiny_http::Response::from_string(
+                r#"{"message":{"content":"??|??"}}"#,
+            ))
+            .unwrap();
+        let second = server
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        wait.recv_timeout(Duration::from_secs(1)).unwrap();
+        second
+            .respond(tiny_http::Response::from_string(
+                r#"{"message":{"content":"??"}}"#,
+            ))
+            .unwrap();
+    });
+    send_str(&core, 1, "kanjidesu");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "????");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "????");
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while core.interactive_count.load(Ordering::Relaxed) != 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "????");
+}
+
+#[test]
+fn multi_clause_navigation_and_commit_keep_utf16_offsets() {
+    let (_dir, core, server) = offline_core();
+    let reply = reply_once(server, "😀で|試す");
+    send_str(&core, 1, "egaodetamesu");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "😀で試す");
+    reply.join().unwrap();
+    for (key, span) in [(VK_RIGHT, (3, 2)), (VK_RIGHT, (3, 2)), (VK_LEFT, (0, 3))] {
+        assert!(
+            matches!(send_vk(&core, 1, key), EngineResponse::UpdateComposition {
+            active_clause_utf16, .. } if active_clause_utf16 == Some(span))
+        );
+    }
+    assert!(
+        matches!(send_vk(&core, 1, VK_RETURN), EngineResponse::Commit { text } if text == "😀で試す")
+    );
+}
+
+#[test]
+fn multi_clause_alternatives_include_lexicon_homophones_and_pass_reading() {
+    let (_dir, mut core, server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data(
+        "かんじ\tword\t完治\t幹事\t感じ\t漢字\n".into(),
+    ));
+    let worker = std::thread::spawn(move || {
+        let mut first = server.recv().unwrap();
+        let mut body1 = String::new();
+        first.as_reader().read_to_string(&mut body1).unwrap();
+        first
+            .respond(tiny_http::Response::from_string(
+                serde_json::json!({"message": {"content": "違う|感じの|使い方"}}).to_string(),
+            ))
+            .unwrap();
+
+        let mut second = server.recv().unwrap();
+        let mut body2 = String::new();
+        second.as_reader().read_to_string(&mut body2).unwrap();
+        second
+            .respond(tiny_http::Response::from_string(
+                serde_json::json!({"message": {"content": "感じの|かんじの"}}).to_string(),
+            ))
+            .unwrap();
+        body2
+    });
+
+    send_str(&core, 1, "chigaukanjinotsukaikata");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "違う感じの使い方");
+    assert_eq!(display(send_vk(&core, 1, VK_RIGHT)), "違う感じの使い方");
+
+    let EngineResponse::UpdateComposition { candidates, .. } = send_vk(&core, 1, VK_SPACE)
+    else {
+        panic!("expected candidates");
+    };
+    let texts: Vec<&str> = candidates.iter().map(|c| c.text.as_str()).collect();
+    assert!(texts.contains(&"漢字の"), "missing 漢字の in {texts:?}");
+    assert!(texts.contains(&"幹事の"), "missing 幹事の in {texts:?}");
+
+    let alt_req_body = worker.join().unwrap();
+    assert!(
+        alt_req_body.contains(r#"reading=\"かんじ\""#),
+        "expected reading hint in {alt_req_body}"
+    );
+}
+
+#[test]
+fn empty_model_output_falls_back_to_local_candidates() {
+    let (_dir, core, server) = offline_core();
+    let reply = reply_once(server, "");
+    send_str(&core, 1, "kana");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "かな");
+    reply.join().unwrap();
+    assert_eq!(display(send_vk(&core, 1, VK_DOWN)), "カナ");
+    assert_eq!(display(send_vk(&core, 1, VK_UP)), "かな");
+    assert_eq!(display(send_vk(&core, 1, VK_UP)), "kana");
+}
+
+#[test]
+fn ci_regression_matrix_covers_punctuation_homophones_and_english_fallbacks() {
+    let (_dir, mut core, _server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data(
+        "しこう\tword\t思考\t施行\t試行\nはし\tword\t橋\t箸\t端\n".into(),
+    ));
+    let context = ContextSnapshot::default();
+
+    // 1. Standalone punctuation is always handled locally without network dependency.
+    for (raw, expected_top, expected_alt) in [
+        ("!", "！", "!"),
+        ("!!", "！！", "!!"),
+        ("?", "？", "?"),
+        ("!?", "！？", "!?"),
+    ] {
+        let clauses = core.build_initial_clauses(&context, raw, false, None);
+        assert_eq!(clauses.len(), 1, "{raw}");
+        assert_eq!(clauses[0].current_text(), expected_top, "{raw}");
+        assert!(
+            clauses[0].candidates.iter().any(|c| c.text == expected_alt),
+            "missing {expected_alt} for {raw}"
+        );
+    }
+
+    // 2. Empty/failed model output on English+particle never falls back to mangled half-kana.
+    for (raw, expected, forbidden) in [
+        ("Classno", "Classの", "cぁっsの"),
+        ("Slackde", "Slackで", "sぁckで"),
+        ("Discordde", "Discordで", "ぢscおrっで"),
+        ("Gmailni", "Gmailに", "gまいlに"),
+        ("creative", "creative", "cれあちゔぇ"),
+    ] {
+        core.conversion_cache
+            .lock()
+            .unwrap()
+            .insert(EngineCore::cache_key(&context, raw), (vec![], vec![]));
+        let clauses = core.build_initial_clauses(&context, raw, false, None);
+        assert_eq!(clauses[0].current_text(), expected, "{raw}");
+        assert!(
+            clauses[0].candidates.iter().all(|c| c.text != forbidden),
+            "mangled candidate {forbidden} leaked for {raw}"
+        );
+    }
+
+    // 3. First-line pipe-separated homophones normalize into a single clause with deduplicated alts.
+    let mut res = crate::llm::ConversionResult {
+        clauses: vec!["思考".into(), "施行".into(), "試行".into(), "思考".into()],
+        extra_candidates: vec![],
+    };
+    EngineCore::normalize_model_result(&core.lexicon, "しこう", "", &mut res);
+    assert_eq!(res.clauses, vec!["思考"]);
+    assert_eq!(res.extra_candidates, vec!["施行", "試行", "思考"]);
+}
+
+#[test]
+fn live_enter_commits_exact_displayed_text_ignoring_late_background_updates() {
+    let (_dir, mut core, _server) = offline_core();
+    core.live_convert_enabled = true;
+    let ctx = ContextSnapshot::default();
+    send_str(&core, 1, "kyouha");
+    // Simulate a late background prefetch/live_zenz arriving right before Enter.
+    core.conversion_cache.lock().unwrap().insert(
+        EngineCore::cache_key(&ctx, "kyouha"),
+        (vec!["驚破".into()], vec![]),
+    );
+    core.live_cache.lock().unwrap().insert(
+        1,
+        LiveCacheEntry {
+            raw_prefix: "kyouha".into(),
+            converted_prefix: "今日は".into(),
+            generation: 0,
+        },
+    );
+    // Enter must commit what was actually displayed ("きょうは"), not the unseen late update.
+    assert!(matches!(
+        send_vk(&core, 1, VK_RETURN),
+        EngineResponse::Commit { text } if text == "きょうは"
+    ));
+}
+
+#[test]
+fn live_guards_reject_overprediction_and_short_midword_particles() {
+    // Ahead-of-caret suffix prediction and invented punctuation are rejected.
+    assert!(!EngineCore::is_complete_live_result(
+        "さきにかいぜんのいっすえをだしてお",
+        "先に改善のIssueを出しておいてください。"
+    ));
+    assert!(!EngineCore::is_complete_live_result("きょうは", "今日は。"));
+    // Normal kanji conversion is accepted.
+    assert!(EngineCore::is_complete_live_result("きょうは", "今日は"));
+    // Short 2-3 char mid-word prefixes ending in particle-like kana are not safe boundaries.
+    assert!(!EngineCore::is_safe_live_boundary("たの"));
+    assert!(!EngineCore::is_safe_live_boundary("とも"));
+    assert!(!EngineCore::is_safe_live_boundary("なが"));
+    assert!(EngineCore::is_safe_live_boundary("きょうは"));
+}
+
+#[test]
+fn shift_backspace_and_delete_request_remove_learned_candidates_from_popup() {
+    let (_dir, core, server) = offline_core();
+    core.profiler.record_commit(1, "yamada", "誤学習フレーズ");
+    core.profiler.record_commit(1, "yamada", "山田");
+
+    let reply = reply_once(server, "山田");
+    send_str(&core, 1, "yamada");
+    let EngineResponse::UpdateComposition {
+        candidates,
+        selected_index,
+        ..
+    } = send_vk(&core, 1, VK_SPACE)
+    else {
+        panic!("expected UpdateComposition");
+    };
+    reply.join().unwrap();
+
+    assert_eq!(selected_index, 0);
+    assert!(candidates
+        .iter()
+        .any(|c| c.text == "誤学習フレーズ" && c.learned));
+    assert!(candidates.iter().any(|c| c.text == "山田" && c.learned));
+    assert!(candidates.iter().any(|c| c.text == "やまだ" && !c.learned));
+
+    // Delete the non-selected or specific learned candidate via DeleteLearnedCandidate
+    let bogus_idx = candidates
+        .iter()
+        .position(|c| c.text == "誤学習フレーズ")
+        .unwrap();
+    let EngineResponse::UpdateComposition {
+        candidates: after_click,
+        ..
+    } = core.handle(EngineRequest::DeleteLearnedCandidate {
+        session_id: 1,
+        candidate_index: bogus_idx,
+    })
+    else {
+        panic!("expected UpdateComposition after DeleteLearnedCandidate");
+    };
+    assert!(!after_click.iter().any(|c| c.text == "誤学習フレーズ"));
+    assert!(!core
+        .profiler
+        .lookup_exact("yamada", &crate::snippets::PrivateValues::default())
+        .contains(&"誤学習フレーズ".to_string()));
+
+    // Now delete the currently selected learned candidate ("山田") via Shift+Backspace
+    let EngineResponse::UpdateComposition {
+        candidates: after_shift_bs,
+        ..
+    } = core.handle(EngineRequest::KeyDown {
+        session_id: 1,
+        vkey: VK_BACK,
+        ch: None,
+        shift: true,
+        ctrl: false,
+        alt: false,
+        context: ContextSnapshot::default(),
+    })
+    else {
+        panic!("expected UpdateComposition after Shift+Backspace");
+    };
+    assert!(!after_shift_bs.iter().any(|c| c.text == "山田"));
+
+    // Pressing Shift+Backspace on a non-learned candidate ("やまだ") is a safe no-op
+    let before_len = after_shift_bs.len();
+    let EngineResponse::UpdateComposition {
+        candidates: after_noop,
+        ..
+    } = core.handle(EngineRequest::KeyDown {
+        session_id: 1,
+        vkey: VK_BACK,
+        ch: None,
+        shift: true,
+        ctrl: false,
+        alt: false,
+        context: ContextSnapshot::default(),
+    })
+    else {
+        panic!("expected UpdateComposition no-op on non-learned candidate");
+    };
+    assert_eq!(after_noop.len(), before_len);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_swift_client_handles_cancel_and_reuses_socket() {
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    let (dir, core, _server) = offline_core();
+    let client = dir.path().join("client");
+    let build = Command::new("swiftc")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../macos"))
+        .args([
+            "Sources/UnixSocketClient.swift",
+            "Sources/CandidatePage.swift",
+            "Tests/main.swift",
+            "-o",
+        ])
+        .arg(&client)
+        .status()
+        .unwrap();
+    assert!(build.success());
+
+    // Darwin limits sun_path to 104 bytes. The default TMPDIR may be much longer.
+    let sockets = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = sockets.path().join("test.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let worker = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        crate::pipe_server::serve_stream(stream.try_clone().unwrap(), stream, Arc::new(core));
+    });
+    let status = Command::new(client).arg(socket).status().unwrap();
+    assert!(status.success());
+    worker.join().unwrap();
+}
+
+#[test]
+#[ignore]
+fn live_e2e_multi_candidate_and_auto_learning() {
+    let (_dir, core) = isolated_core(LlmConfig::from_env(), r#"{"snippets":{}}"#);
+
+    // 1. Multi-candidate homophone on first Space + digit '2' quick commit
+    send_str(&core, 1, "koukai");
+    let r1 = send_vk(&core, 1, VK_SPACE);
+    println!("1) koukai + Space -> {:?}", r1);
+    let r1_commit = send_vk(&core, 1, 0x32); // '2'
+    println!("   Digit '2' -> {:?}", r1_commit);
+
+    let EngineResponse::UpdateComposition { candidates, .. } = r1 else {
+        panic!("missing candidates");
+    };
+    assert!(matches!(r1_commit, EngineResponse::Commit { text } if text == candidates[1].text));
+
+    // 2. Zero-effort auto-learning: cancel "tameapaka", split-commit "溜め" + "アパカ"
+    send_str(&core, 2, "tameapaka");
+    let r2_before = send_vk(&core, 2, VK_SPACE);
+    println!("2a) tameapaka (before) -> {:?}", r2_before);
+    send_vk(&core, 2, VK_ESCAPE);
+    send_vk(&core, 2, VK_ESCAPE);
+
+    // Split-type "tame" -> Space -> Enter, then "apaka" -> Space -> Enter
+    send_str(&core, 2, "tame");
+    let _ = send_vk(&core, 2, VK_SPACE);
+    let c1 = send_vk(&core, 2, VK_RETURN);
+    send_str(&core, 2, "apaka");
+    let _ = send_vk(&core, 2, VK_SPACE);
+    let c2 = send_vk(&core, 2, VK_RETURN);
+    println!("2b) split commits -> {:?} + {:?}", c1, c2);
+
+    // Retry "tameapaka" -> should now immediately propose "溜めアパカ" (or combined split)!
+    send_str(&core, 2, "tameapaka");
+    let r2_after = send_vk(&core, 2, VK_SPACE);
+    println!("2c) tameapaka (AFTER auto-learn) -> {:?}", r2_after);
+    let (EngineResponse::Commit { text: first }, EngineResponse::Commit { text: second }) =
+        (c1, c2)
+    else {
+        panic!("missing split commits");
+    };
+    assert_eq!(display(r2_after), format!("{first}{second}"));
+    let _ = send_vk(&core, 2, VK_RETURN);
+
+    // 3. Brand-new compound sentence using the auto-learned term!
+    send_str(&core, 3, "tameapakawoutsu");
+    let r3 = send_vk(&core, 3, VK_SPACE);
+    println!("3) compound 'tameapakawoutsu' -> {:?}", r3);
+    let _ = send_vk(&core, 3, VK_RETURN);
+}
+
+#[test]
+#[ignore]
+fn live_e2e_live_convert_and_typos() {
+    let (_dir, core) = isolated_core(LlmConfig::from_env(), r#"{"snippets":{}}"#);
+
+    // 1. Live kanji conversion WITHOUT pressing Space (simulated human typing ~90ms/key)
+    let mut last_display = String::new();
+    for ch in "kyouhaiitenkidesu.".chars() {
+        let vk = ch.to_ascii_uppercase() as u16;
+        let resp = core.handle(EngineRequest::KeyDown {
+            session_id: 700,
+            vkey: vk,
+            ch: Some(ch),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot::default(),
+        });
+        if let EngineResponse::UpdateComposition { display_text, .. } = resp {
+            last_display = display_text;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(90));
+    }
+    println!("1) Live convert (NO Space): '{}'", last_display);
+    let commit = send_vk(&core, 700, VK_RETURN);
+    println!("   Enter commit (NO Space): {:?}", commit);
+
+    // 2. Typo auto-correction via Space (Japanese & English typos)
+    send_str(&core, 701, "konichiha");
+    let r_jp = send_vk(&core, 701, VK_SPACE);
+    println!("2) Typo 'konichiha' + Space -> {:?}", r_jp);
+    assert_eq!(display(r_jp), "こんにちは");
+    let _ = send_vk(&core, 701, VK_RETURN);
+
+    send_str(&core, 702, "git comit -m fix");
+    let r_en = send_vk(&core, 702, VK_SPACE);
+    println!("3) Typo 'git comit -m fix' + Space -> {:?}", r_en);
+    assert_eq!(display(r_en), "git commit -m fix");
+    let _ = send_vk(&core, 702, VK_RETURN);
+
+    // 4. Verify NO over-prediction on "de-tabunnseki" (must NOT become "データ分析き"!)
+    let mut trace = Vec::new();
+    for ch in "de-tabunnsekiwo".chars() {
+        let vk = ch.to_ascii_uppercase() as u16;
+        let resp = core.handle(EngineRequest::KeyDown {
+            session_id: 703,
+            vkey: vk,
+            ch: Some(ch),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot::default(),
+        });
+        if let EngineResponse::UpdateComposition { display_text, .. } = resp {
+            trace.push(display_text);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    println!("4) Live trace 'de-tabunnsekiwo': {:?}", trace.last());
+    assert!(!trace.iter().any(|s| s.contains("データ分析き")));
+    let _ = send_vk(&core, 703, VK_RETURN);
+
+    // 5. Typo "deta-bunnseki" + Space -> "データ分析"
+    send_str(&core, 704, "deta-bunnseki");
+    let r_typo = send_vk(&core, 704, VK_SPACE);
+    println!("5) Typo 'deta-bunnseki' + Space -> {:?}", r_typo);
+    assert_eq!(display(r_typo), "データ分析");
+    let _ = send_vk(&core, 704, VK_RETURN);
+}
