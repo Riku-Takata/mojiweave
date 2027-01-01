@@ -238,6 +238,24 @@ impl EngineCore {
             return self.build_initial_clauses(context, raw, names_only, Some(live));
         }
         let mut prefixes = prefixes;
+        let mut reconsidered = false;
+        // A punctuation keystroke can freeze the visible preview. On explicit Space
+        // reconsider the last Japanese sentence together with its punctuation.
+        if !context.left_context.is_empty() && self.live_convert_enabled {
+            if let Some(last) = prefixes.last() {
+                let start = prefixes.iter().rev().nth(1).map_or(0, |part| part.end);
+                let body = &raw[start..last.end];
+                let suffix = &raw[last.end..];
+                if last.converted && !body.is_empty()
+                    && body.bytes().all(|b| b.is_ascii_lowercase())
+                    && !suffix.is_empty() && suffix.bytes().all(|b| b".,!?".contains(&b))
+                    && standalone_term(body).is_none()
+                {
+                    prefixes.pop();
+                    reconsidered = true;
+                }
+            }
+        }
         let tail = &raw[prefixes.last().map_or(0, |p| p.end)..];
         prefixes.push(Prefix {
             end: raw.len(),
@@ -266,13 +284,27 @@ impl EngineCore {
                 clauses.push(clause);
             } else {
                 let session = (start == raw.len()).then_some(live);
-                clauses.extend(self.build_clauses_until(
+                let mut converted = self.build_clauses_until(
                     context,
                     piece,
                     false,
                     session,
                     Some(deadline),
-                ));
+                );
+                if reconsidered && session.is_some() {
+                    if let [one] = converted.as_mut_slice() {
+                        // A failed model request can leave only literal kana. Preserve
+                        // the visible spelling in that case, including punctuation.
+                        if one.current_text() == romaji_to_hiragana(piece) {
+                            let spelling = part.display;
+                            one.push_unique(spelling.clone(), CandidateKind::Kanji);
+                            if let Some(index) = one.candidates.iter().position(|c| c.text == spelling) {
+                                one.candidates[..=index].rotate_right(1);
+                            }
+                        }
+                    }
+                }
+                clauses.extend(converted);
             }
         }
         clauses

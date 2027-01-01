@@ -242,7 +242,8 @@ fn public_replay() {
     lex.load_preview(&fs::read_to_string(data.join("preview.tsv")).unwrap());
     let mode = std::env::var("MW_BENCH_MODE").unwrap();
     let models = mode == "loopback";
-    let contextual = mode == "context";
+    let live_replay = mode == "context-live";
+    let contextual = mode == "context" || live_replay;
     let (_dir, mut core, _server) = if contextual {
         let config_path = std::env::var("MW_BENCH_CONFIG").unwrap_or_default();
         let mut config = LlmConfig {
@@ -300,7 +301,7 @@ fn public_replay() {
     {
         let (raw, left) = line.split_once('\t').unwrap();
         let id = i as u64 + 1;
-        if contextual {
+        if contextual && !live_replay {
             // Isolate Space inference from speculative requests during typing.
             core.interactive_count.store(8, Ordering::Relaxed);
         }
@@ -332,7 +333,7 @@ fn public_replay() {
             if shown(&core, id).is_empty() {
                 empty_updates += 1;
             }
-            if models {
+            if models || live_replay {
                 std::thread::sleep(Duration::from_millis(90));
             }
         }
@@ -341,7 +342,7 @@ fn public_replay() {
             std::thread::sleep(Duration::from_millis(360));
         }
         let now = Instant::now();
-        if contextual {
+        if contextual && !live_replay {
             core.interactive_count.store(0, Ordering::Relaxed);
         }
         let space = match key(VK_SPACE, None) {
@@ -351,9 +352,11 @@ fn public_replay() {
         let elapsed = now.elapsed().as_micros();
         let mut choices = vec![space.clone()];
         let mut model_result = false;
+        let clause_count;
         {
             let sessions = core.sessions.lock().unwrap();
             let clauses = &sessions[&id].clauses;
+            clause_count = clauses.len();
             if let [one] = clauses.as_slice() {
                 model_result = contextual && one.candidates.first()
                     .is_some_and(|c| c.label == CandidateKind::AiBest);
@@ -372,6 +375,7 @@ fn public_replay() {
         }
         rows.push(json!({
             "model_result": model_result,
+            "clause_count": clause_count,
             "live": live,
             "space": space,
             "choices": choices,

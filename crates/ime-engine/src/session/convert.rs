@@ -641,6 +641,8 @@ impl EngineCore {
                 }
             }
         }
+        let preview_is_ascii = preview.is_ascii();
+        let exact_input_unmodified = literal == hira;
         let preserve_preview = hira.chars().any(|c| c.is_ascii_alphabetic());
         if clause.candidates.is_empty() {
             crate::diagnostics::conversion("kana_fallback");
@@ -652,20 +654,20 @@ impl EngineCore {
             clause.push_unique(em, CandidateKind::Kanji);
         }
         if preserve_preview {
-            let suggest = !preview.is_ascii();
             clause.push_unique(preview, CandidateKind::RawAscii);
-            // A speculative repair must not replace an existing live or literal candidate.
-            if suggest {
-                for word in self.lexicon.spelling_repairs(body, reading) {
-                    clause.push_unique(restore_punctuation(&word, suffix), CandidateKind::Kanji);
-                }
-            }
         } else {
             clause.push_unique(hira.clone(), CandidateKind::Hiragana);
             clause.push_unique(literal, CandidateKind::Hiragana);
             clause.push_unique(kata, CandidateKind::Katakana);
         }
         clause.push_unique(raw.to_string(), CandidateKind::RawAscii);
+
+        // Suggest repairs only after the original candidates, including literal input.
+        if !preview_is_ascii && exact_input_unmodified {
+            for word in self.lexicon.spelling_repairs(body, reading) {
+                clause.push_unique(restore_punctuation(&word, suffix), CandidateKind::Kanji);
+            }
+        }
 
         // Preserve quick keys for common words. Avoid a Cartesian product of
         // name variants here: Tab exposes the full independent lists.
@@ -679,8 +681,14 @@ impl EngineCore {
             }
         }
         if let Some((surnames, given)) = split {
-            for name in given {
+            for name in &given {
                 clause.push_unique(format!("{}{name}", surnames[0]), CandidateKind::Kanji);
+            }
+            // Keep the existing order and add a bounded set of alternate surnames.
+            for surname in surnames.iter().skip(1).take(3) {
+                for name in given.iter().take(4) {
+                    clause.push_unique(format!("{surname}{name}"), CandidateKind::Kanji);
+                }
             }
         }
         vec![clause]

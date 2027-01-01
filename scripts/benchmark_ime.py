@@ -60,12 +60,16 @@ def main():
     parser.add_argument("--context-model", help="Ollama model for the 200 context cases, Space only")
     parser.add_argument("--context-config", type=Path,
                         help="use configured Tailscale LLM and Zenz for the 200 public context cases")
+    parser.add_argument("--live-replay", action="store_true",
+                        help="enable speculative conversion and 90ms key intervals for context cases")
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.context_config and args.context_model:
         parser.error("select one context inference source")
     contextual = args.context_model or args.context_config
+    if args.live_replay and not contextual:
+        parser.error("--live-replay requires --context-config or --context-model")
     if contextual and (args.models or args.mixed):
         parser.error("context inference requires the Japanese context set alone")
     groups = MIX if args.mixed else JA
@@ -79,6 +83,8 @@ def main():
     if args.mixed and len(inputs) != 1137:
         parser.error("expected 1137 unspaced mixed cases; check the corpus revision")
     mode = "context" if contextual else "loopback" if args.models else "offline"
+    if args.live_replay:
+        mode = "context-live"
     hashes = {name: hashlib.sha256((args.data / name).read_bytes()).hexdigest()
               for name in ("preview.tsv", "lexicon.tsv")}
     with tempfile.TemporaryDirectory() as tmp:
@@ -105,6 +111,8 @@ def main():
               "key_us_p50_p95_p99": percentiles(t for r in rows for t in r["key_us"]),
               "space_us_p50_p95_p99": percentiles(r["space_us"] for r in rows)}
     if contextual:
+        report["multi_clause"] = sum(row["clause_count"] > 1 for row in rows)
+        report["unchanged_at_space"] = sum(row["live"] == row["space"] for row in rows)
         report["model"] = model
         report["zenz"] = bool(args.context_config)
         report["transport"] = "tailscale" if args.context_config else "loopback"
