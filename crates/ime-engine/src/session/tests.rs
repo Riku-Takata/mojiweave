@@ -2589,3 +2589,35 @@ fn unique_person_prefix_requires_a_matching_particle_and_keeps_other_clauses() {
         assert_eq!(core.name_prefix_repair(reading, text), None);
     }
 }
+
+#[test]
+fn space_reviews_a_frozen_japanese_sentence_without_prior_context() {
+    let (_dir, mut core, server) = offline_core();
+    core.live_convert_enabled = true;
+    cache_piece(&core, "kyouha", "今日は");
+    cache_piece(&core, "iitenkidesu", "いい天気です");
+    send_str(&core, 1, "kyouha,iitenkidesu.");
+    let reply = reply_once(server, "今日は、|良い天気です");
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), "今日は、良い天気です。");
+    let request = reply.join().unwrap();
+    assert!(request.contains("kyouha,iitenkidesu"));
+    assert!(request.contains("きょうは、いいてんきです"));
+    assert_eq!(display(send_vk(&core, 1, VK_RIGHT)), "今日は、良い天気です。");
+}
+
+#[test]
+fn space_keeps_a_frozen_preview_if_the_model_drops_text_or_punctuation() {
+    let (_dir, mut core, server) = offline_core();
+    core.live_convert_enabled = true;
+    let raw = "kyouha,iitenkidesu.";
+    cache_piece(&core, "kyouha", "今日は");
+    cache_piece(&core, "iitenkidesu", "いい天気です");
+    for (id, answer) in [(1, "今日。"), (2, "今日は良い天気です。")] {
+        cache_piece(&core, raw, answer);
+        send_str(&core, id, raw);
+        let preview = core.sessions.lock().unwrap()[&id].last_displayed.clone();
+        assert_eq!(preview, "今日は、いい天気です。");
+        assert_eq!(display(send_vk(&core, id, VK_SPACE)), preview);
+    }
+    assert!(server.try_recv().unwrap().is_none());
+}

@@ -98,6 +98,8 @@ python3 scripts/benchmark_ime.py ../ime-benchmark-system \
 
 `people.first` は Space の第一候補に正解表記が含まれた人名数です。1 問に複数の人名があれば個別に数えます。正解表記は集計にだけ使います。文全体の一致数は `counts`、単一文節の上位 5 候補に正解表記が含まれた件数は `people.single_clause_top5` で確認できます。複数文節の候補の組み合わせは集計対象外です。`people.repairs` は同じ変換結果に対する人名補正の前後を示します。
 
+人名の測定に `--live-replay` を追加すると、90ms間隔で入力し、句読点で分割された文を Space で再評価します。`sentence_review` は再評価の試行数、採用数、入力中の表示から文全体の正誤が変わった件数を示します。採用数には表示が変わらなかった場合も含みます。
+
 Mac 上の Ollama だけで測る場合は以下を使います。
 
 ```sh

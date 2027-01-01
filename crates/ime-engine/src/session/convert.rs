@@ -19,6 +19,8 @@ use super::EngineCore;
 thread_local! {
     pub(super) static CONTEXT_TIMING: std::cell::Cell<Option<(u128, u128, bool)>> =
         const { std::cell::Cell::new(None) };
+    pub(super) static SENTENCE_REVIEW: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
     pub(super) static BEFORE_NAME_REPAIR: std::cell::Cell<Option<String>> =
         const { std::cell::Cell::new(None) };
     pub(super) static BEFORE_RANKING: std::cell::Cell<Option<String>> =
