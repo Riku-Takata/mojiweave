@@ -62,6 +62,8 @@ def main():
                         help="use configured Tailscale LLM and Zenz for the 200 public context cases")
     parser.add_argument("--live-replay", action="store_true",
                         help="enable speculative conversion and 90ms key intervals for context cases")
+    parser.add_argument("--verify-commit", action="store_true",
+                        help="check Enter commits after all cases have been converted")
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
@@ -102,6 +104,7 @@ def main():
                         "session::tests::quality::public_replay", "--", "--ignored", "--exact"],
                        cwd=ROOT, check=True, env=dict(os.environ, MW_BENCH_MODE=mode, MW_BENCH_MODEL=model,
                        MW_BENCH_CONFIG=str(args.context_config.resolve()) if args.context_config else "",
+                       MW_BENCH_VERIFY_COMMIT="1" if args.verify_commit else "0",
                        MW_BENCH_KEYS=str(keys),
                        MW_BENCH_DATA=str(args.data.resolve()), MW_BENCH_RESULTS=str(output)))
         rows = json.loads(output.read_text(encoding="utf8"))
@@ -110,7 +113,16 @@ def main():
               "counts": summarize(inputs, rows), "sha256": hashes,
               "key_us_p50_p95_p99": percentiles(t for r in rows for t in r["key_us"]),
               "space_us_p50_p95_p99": percentiles(r["space_us"] for r in rows)}
+    if args.verify_commit:
+        report["commit_exact"] = sum(row["commit"] in case[-1] for case, row in zip(inputs, rows))
+        report["commit_mismatches"] = sum(row["commit"] != row["space"] for row in rows)
     if contextual:
+        timings = [row["context_timing"] for row in rows if row["context_timing"]]
+        report["context_attempts"] = len(timings)
+        report["context_answers"] = sum(t[2] for t in timings)
+        if timings:
+            report["before_llm_us_p50_p95_p99"] = percentiles(t[0] for t in timings)
+            report["llm_wait_us_p50_p95_p99"] = percentiles(t[1] for t in timings)
         report["multi_clause"] = sum(row["clause_count"] > 1 for row in rows)
         report["unchanged_at_space"] = sum(row["live"] == row["space"] for row in rows)
         report["model"] = model

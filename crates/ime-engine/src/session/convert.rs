@@ -14,6 +14,13 @@ use super::state::{
 };
 use super::EngineCore;
 
+// Public replay measures the two waits on the synchronous Space caller.
+#[cfg(test)]
+thread_local! {
+    pub(super) static CONTEXT_TIMING: std::cell::Cell<Option<(u128, u128, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl EngineCore {
     /// Preserve unrelated clauses even when the model splits a name across rows.
     fn restore_names_in_clauses(&self, raw: &str, segments: &mut Vec<String>) {
@@ -427,7 +434,6 @@ impl EngineCore {
             };
             let mut zenz_res = None;
             let candidates = contextual.then(|| {
-
                 // Give the sentence model a short head start without extending the Space deadline.
                 let wait = deadline.saturating_duration_since(Instant::now())
                     .min(std::time::Duration::from_millis(120));
@@ -454,6 +460,8 @@ impl EngineCore {
                 }
                 words
             });
+            #[cfg(test)]
+            let rank_started = Instant::now();
             let model = self.start_interactive(move || {
                 let result = if let Some(words) = candidates {
                     llm.convert_in_context(&ctx.left_context, &reading, &words)
@@ -513,6 +521,14 @@ impl EngineCore {
                     .ok()
                     .flatten()
             });
+            #[cfg(test)]
+            if contextual {
+                CONTEXT_TIMING.set(Some((
+                    rank_started.duration_since(started).as_micros(),
+                    rank_started.elapsed().as_micros(),
+                    ranked.is_some(),
+                )));
+            }
             let (segments, extra_candidates) = if contextual {
                 ranked.unwrap_or_default()
             } else {
