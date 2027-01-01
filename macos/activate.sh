@@ -36,6 +36,10 @@ if [[ -s data/preview.tsv ]]; then
     install -m 644 data/preview.tsv "$RUNTIME_DIR/data/preview.tsv"
 fi
 
+if [[ -s data/sentence.tsv ]]; then
+    install -m 644 data/sentence.tsv "$RUNTIME_DIR/data/sentence.tsv"
+fi
+
 cat > "$LAUNCH_AGENT" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

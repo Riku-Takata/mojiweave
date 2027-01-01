@@ -89,6 +89,9 @@ def main():
         mode = "context-live"
     hashes = {name: hashlib.sha256((args.data / name).read_bytes()).hexdigest()
               for name in ("preview.tsv", "lexicon.tsv")}
+    sentence_index = args.data / "sentence.tsv"
+    if sentence_index.exists():
+        hashes["sentence.tsv"] = hashlib.sha256(sentence_index.read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory() as tmp:
         keys, output = Path(tmp) / "keys", Path(tmp) / "output"
         keys.write_text("".join(f"{raw}\t{left}\n" for _, _, raw, left, _ in inputs), encoding="utf8")

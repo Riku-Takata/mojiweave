@@ -16,6 +16,12 @@
 
 macOS のインストーラーは初回に `data/preview.tsv` も生成します。Windows では辞書生成後に `python scripts/build_preview.py` を実行します。更新には同じスクリプトを実行して再インストールまたは再起動してください。生成時に [Mozc の辞書](https://github.com/google/mozc/tree/83e3c2bc7dd937cdfaeefc12dffce68a1e4a58bb/src/data/dictionary_oss) のコストと [Vim 日本語ヘルプ](https://github.com/vim-jp/vimdoc-ja/tree/ce6b8e31b06ece5d372e54829a70fd53500af6a0/doc) の複合語出現回数を使います。これらの取得は生成時のみで、ローカルに保存したファイルは `--source-dir` で指定できます。索引は Git 管理外です。生成できなかった場合も従来の変換は利用できます。
 
+## 全文候補の生成
+
+`python3 scripts/build_preview.py` は `preview.tsv` と同じディレクトリに `sentence.tsv` を生成します。既存の辞書を使う端末では一度このコマンドを実行し、macOS では再インストール、Windows ではエンジンを再起動します。
+
+Space で4〜40文字のかなを変換するとき、読みごとに最大8件の表記と Mozc の単語コストを使います。各位置で合計コストが小さい8件までを残し、助詞や辞書にない部分はかなのまま保持できます。単語のコストに加え、かなをそのまま残す場合のコストをエンジン側で設定しています。既存の候補に続けて全文候補を追加します。索引がない環境でも従来の変換を使えます。
+
 ## 辞書の出典と利用条件
 
 > `data/lexicon.tsv` は [JMdict](https://www.edrdg.org/jmdict/j_jmdict.html) 、[JMnedict](https://www.edrdg.org/enamdict/enamdict_doc.html)、[KANJIDIC2](https://www.edrdg.org/kanjidic/kanjidic2.html) からの派生データ（Git 管理外）です。原辞書の著作権は Electronic Dictionary Research and Development Group に帰属し、[EDRDG の利用条件](https://www.edrdg.org/edrdg/licence.html) と [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) が適用されます。

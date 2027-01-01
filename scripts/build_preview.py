@@ -13,7 +13,7 @@ SOURCES.update({name + ".jax": DOCS for name in
                 ("insert", "cmdline", "editing", "options", "map", "eval", "usr_24", "usr_41")})
 
 
-def build(lexicon, costs, documents):
+def build(lexicon, costs, documents, sentence_costs=None):
     words, blocked = {}, set()
     for line in lexicon:
         reading, kind, *forms = line.rstrip().split("\t")
@@ -27,6 +27,26 @@ def build(lexicon, costs, documents):
     scores = defaultdict(dict)
     for line in costs:
         reading, _, _, cost, form, *_ = line.rstrip("\r\n").split("\t")
+        if sentence_costs is not None and 2 <= len(reading) <= 16 and reading not in blocked:
+            # Match ordinary dictionary words and their inflected stems. A name
+            # sharing the reading alone is insufficient evidence.
+            accepted = form in words.get(reading, ()) or (
+                len(reading) >= 3 and form == reading and re.fullmatch("[ぁ-ゖー]+", reading)
+            )
+            if not accepted and re.fullmatch("[ぁ-ゖー]+", reading) and re.fullmatch("[一-龯ぁ-ゖー]+", form):
+                for ending, plain in (("っ", "る"), ("り", "る"), ("", "る"),
+                                      ("き", "く"), ("し", "す"), ("い", "く")):
+                    if ending and not (reading.endswith(ending) and form.endswith(ending)):
+                        continue
+                    cut = len(ending)
+                    stem = reading[:-cut] if cut else reading
+                    spelling = form[:-cut] if cut else form
+                    if spelling + plain in words.get(stem + plain, ()):
+                        accepted = True
+                        break
+            if accepted and 0 <= int(cost) <= 7000:
+                group = sentence_costs[reading]
+                group[form] = min(int(cost), group.get(form, 99999))
         if (reading in words and reading not in blocked
                 and (form in words[reading] or form == reading)):
             group = scores[reading]
@@ -72,6 +92,8 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("data/preview.tsv"))
     parser.add_argument("--source-dir", type=Path, help="Use cached dictionaryNN.txt and .jax files offline")
     args = parser.parse_args()
+    if args.output.name == "sentence.tsv":
+        parser.error("sentence.tsv is reserved for the weighted dictionary")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         folder = args.source_dir or Path(tmp)
@@ -86,14 +108,21 @@ def main():
                     yield from stream
 
         docs = (path.read_text(encoding="utf-8") for path in folder.glob("*.jax"))
+        sentence_costs = defaultdict(dict)
         with args.lexicon.open(encoding="utf-8") as lexicon:
-            index = build(lexicon, rows(), docs)
+            index = build(lexicon, rows(), docs, sentence_costs)
         if not index:
             raise ValueError("No live conversion entries")
         target = Path(tmp) / "preview"
         with target.open("w", encoding="utf-8", newline="\n") as out:
             for reading, form in sorted(index.items()):
                 print(reading, form, sep="\t", file=out)
+        costs_target = Path(tmp) / "sentence"
+        with costs_target.open("w", encoding="utf-8", newline="\n") as out:
+            for reading, forms in sorted(sentence_costs.items()):
+                for form, cost in sorted(forms.items(), key=lambda item: (item[1], item[0]))[:8]:
+                    print(reading, cost, form, sep="\t", file=out)
+        costs_target.replace(args.output.with_name("sentence.tsv"))
         target.replace(args.output)
         print(f"Built {len(index)} live conversions")
 

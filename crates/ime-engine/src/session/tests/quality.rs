@@ -240,6 +240,7 @@ fn public_replay() {
     let data = path("MW_BENCH_DATA");
     let mut lex = Lexicon::from_data(fs::read_to_string(data.join("lexicon.tsv")).unwrap());
     lex.load_preview(&fs::read_to_string(data.join("preview.tsv")).unwrap());
+    lex.load_sentence_index(&data.join("sentence.tsv"));
     let mode = std::env::var("MW_BENCH_MODE").unwrap();
     let models = mode == "loopback";
     let verify_commit = std::env::var("MW_BENCH_VERIFY_COMMIT").as_deref() == Ok("1");
