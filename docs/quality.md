@@ -101,3 +101,7 @@ python3 scripts/benchmark_ime.py ../ime-benchmark-system --context-model gemma4:
 `--context-config` または `--context-model` に `--live-replay` を追加すると、90ms間隔で打鍵し、入力中の先読みも有効にします。最終打鍵の約90ms後に Space を押します。前文は Space でモデルに渡し、入力開始時の文脈は端末内で使います。
 
 `multi_clause` は Space 後に複数文節になった件数、`unchanged_at_space` は入力直後と Space 直後の表示が同じ件数です。モデルの呼び出し回数はこれらの値からは分かりません。各試行は一時プロファイルで行い、Space 直後の候補を採点します。
+
+`--verify-commit` を付けると、全問の Space 後の状態を保持し、再生終了後に各セッションで Enter を押します。確定による学習が後続の変換に影響するのを避けるためです。`commit_exact` は確定文字列の完全一致数、`commit_mismatches` は Space 直後の表示と確定文字列が異なった件数です。
+
+文脈問題の `context_attempts` は、Space 処理中に文脈評価の呼び出しを試みた問題数です。キャッシュだけで結果が得られた場合は含みません。`context_answers` は、そのうち待ち時間内に有効な応答を受け取った件数です。`before_llm_us_p50_p95_p99` は Zenz の待機と候補の準備を含む LLM 起動前の時間、`llm_wait_us_p50_p95_p99` は起動から応答または待機終了までの時間です。いずれもエンジン側の経過時間をマイクロ秒で集計します。

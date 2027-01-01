@@ -242,6 +242,7 @@ fn public_replay() {
     lex.load_preview(&fs::read_to_string(data.join("preview.tsv")).unwrap());
     let mode = std::env::var("MW_BENCH_MODE").unwrap();
     let models = mode == "loopback";
+    let verify_commit = std::env::var("MW_BENCH_VERIFY_COMMIT").as_deref() == Ok("1");
     let live_replay = mode == "context-live";
     let contextual = mode == "context" || live_replay;
     let (_dir, mut core, _server) = if contextual {
@@ -345,6 +346,7 @@ fn public_replay() {
         if contextual && !live_replay {
             core.interactive_count.store(0, Ordering::Relaxed);
         }
+        super::super::convert::CONTEXT_TIMING.set(None);
         let space = match key(VK_SPACE, None) {
             EngineResponse::UpdateComposition { display_text, .. } => display_text,
             _ => String::new(),
@@ -376,6 +378,7 @@ fn public_replay() {
         rows.push(json!({
             "model_result": model_result,
             "clause_count": clause_count,
+            "context_timing": super::super::convert::CONTEXT_TIMING.take(),
             "live": live,
             "space": space,
             "choices": choices,
@@ -383,7 +386,19 @@ fn public_replay() {
             "empty": empty_updates,
             "space_us": elapsed,
         }));
-        core.handle(EngineRequest::Reset { session_id: id });
+        if !verify_commit {
+            core.handle(EngineRequest::Reset { session_id: id });
+        }
+    }
+    // Keep the original sessions until all conversions finish. Committing earlier
+    // would teach the temporary profile spellings from preceding public cases.
+    if verify_commit {
+        for (i, row) in rows.iter_mut().enumerate() {
+            let id = i as u64 + 1;
+            row["commit"] = json!(commit(&core, id));
+            core.handle(EngineRequest::Reset { session_id: id });
+        }
+        core.persistence.flush();
     }
     fs::write(path("MW_BENCH_RESULTS"), serde_json::to_vec(&rows).unwrap()).unwrap();
 }

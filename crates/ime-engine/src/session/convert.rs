@@ -14,6 +14,13 @@ use super::state::{
 };
 use super::EngineCore;
 
+// Public replay measures the two waits on the synchronous Space caller.
+#[cfg(test)]
+thread_local! {
+    pub(super) static CONTEXT_TIMING: std::cell::Cell<Option<(u128, u128, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl EngineCore {
     /// Preserve unrelated clauses even when the model splits a name across rows.
     fn restore_names_in_clauses(&self, raw: &str, segments: &mut Vec<String>) {
@@ -238,6 +245,16 @@ impl EngineCore {
         for word in self.lexicon.lookup(reading, "word") {
             add(word.to_owned());
         }
+        // Offer the other spellings of a short word with a typed ending.
+        for suffix in ["でした", "です", "ます", "する", "した", "だ"] {
+            let Some(stem) = reading.strip_suffix(suffix) else { continue };
+            if self.lexicon.short_preview(stem).is_some() {
+                for word in self.lexicon.lookup(stem, "word") {
+                    add(format!("{word}{suffix}"));
+                }
+                break;
+            }
+        }
         // Expand homophones before a particle, preserving the rest of the reading.
         for (i, particle) in reading.char_indices().skip(1) {
             if !"はがをにでとのもへ".contains(particle) {
@@ -363,24 +380,31 @@ impl EngineCore {
         let profile_snippet = self.profiler.format_for_prompt(&private, raw);
         let cache_key = Self::cache_key(context, raw);
 
-        // 1. Check local LRU / Speculative Prefetch cache first (0ms hit!)
-        let cached = self.conversion_cache.lock().ok().and_then(|mut cache| {
-            if contextual {
-                return None;
-            }
-            cache
-                .get(&cache_key)
-                .filter(|(segs, _)| preserves_learned(segs))
-                .cloned()
-                .or_else(|| {
-                    let mut prefetch_key = cache_key.clone();
-                    prefetch_key.1.clear();
-                    cache
-                        .get(&prefetch_key)
-                        .filter(|(segs, _)| preserves_learned(segs))
-                        .cloned()
-                })
-        });
+        // Contextual rankings require the complete model-visible context.
+        // Keep them separate from the speculative cache keyed by an eight-character tail.
+        let context_key = contextual.then(|| (
+            context.app_name.clone().unwrap_or_default(),
+            context.left_context.clone(),
+            raw.to_owned(),
+        ));
+        let cached = if let Some(key) = &context_key {
+            self.contextual_cache.lock().ok().and_then(|mut cache| cache.get(key).cloned())
+        } else {
+            self.conversion_cache.lock().ok().and_then(|mut cache| {
+                cache
+                    .get(&cache_key)
+                    .filter(|(segs, _)| preserves_learned(segs))
+                    .cloned()
+                    .or_else(|| {
+                        let mut prefetch_key = cache_key.clone();
+                        prefetch_key.1.clear();
+                        cache
+                            .get(&prefetch_key)
+                            .filter(|(segs, _)| preserves_learned(segs))
+                            .cloned()
+                    })
+            })
+        };
 
         let mut learned_fallback = None;
         let (segments, extra_candidates, zenz_res) = if let Some((segs, extra)) = cached {
@@ -410,7 +434,6 @@ impl EngineCore {
             };
             let mut zenz_res = None;
             let candidates = contextual.then(|| {
-
                 // Give the sentence model a short head start without extending the Space deadline.
                 let wait = deadline.saturating_duration_since(Instant::now())
                     .min(std::time::Duration::from_millis(120));
@@ -418,8 +441,27 @@ impl EngineCore {
                 let proposal = zenz_res.as_ref()
                     .map(|(text, _)| split_punctuation(text).0)
                     .filter(|text| !text.is_empty() && !private.contains_in(text));
-                self.context_candidates(&reading, proposal)
+                let mut words = self.context_candidates(&reading, proposal);
+                // A context-free prefetch can suggest a spelling, but cannot decide
+                // the ranking for a new preceding sentence.
+                if words.len() < 8 {
+                    let mut key = cache_key.clone();
+                    key.1.clear();
+                    key.2 = model_body.clone();
+                    let prefetched = self.conversion_cache.lock().ok()
+                        .and_then(|mut cache| cache.get(&key).map(|(parts, _)| parts.concat()));
+                    if let Some(text) = prefetched {
+                        if !private.contains_in(&text) && Self::is_complete_live_result(&reading, &text)
+                            && !words.contains(&text)
+                        {
+                            words.push(text);
+                        }
+                    }
+                }
+                words
             });
+            #[cfg(test)]
+            let rank_started = Instant::now();
             let model = self.start_interactive(move || {
                 let result = if let Some(words) = candidates {
                     llm.convert_in_context(&ctx.left_context, &reading, &words)
@@ -479,6 +521,14 @@ impl EngineCore {
                     .ok()
                     .flatten()
             });
+            #[cfg(test)]
+            if contextual {
+                CONTEXT_TIMING.set(Some((
+                    rank_started.duration_since(started).as_micros(),
+                    rank_started.elapsed().as_micros(),
+                    ranked.is_some(),
+                )));
+            }
             let (segments, extra_candidates) = if contextual {
                 ranked.unwrap_or_default()
             } else {
@@ -497,6 +547,20 @@ impl EngineCore {
                         .ok()
                         .flatten()
                 });
+            }
+            if let Some(key) = context_key {
+                if !segments.is_empty() {
+                    let mut alternatives = extra_candidates.clone();
+                    if let Some((text, _)) = &zenz_res {
+                        let text = restore_punctuation(text, suffix);
+                        if !alternatives.contains(&text) && segments[0] != text {
+                            alternatives.push(text);
+                        }
+                    }
+                    if let Ok(mut cache) = self.contextual_cache.lock() {
+                        cache.insert(key, (segments.clone(), alternatives));
+                    }
+                }
             }
             if let Some((zenz_text, elapsed)) = &zenz_res {
                 println!(

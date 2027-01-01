@@ -66,6 +66,12 @@ impl EngineCore {
     /// Prefetch at safe boundaries or after a 180ms pause while `gemma4:12b`
     /// is warm in VRAM, pre-computes the conversion in background so `Space` hits in ~0ms!
     pub(super) fn schedule_speculative_prefetch(&self, session_id: u64, raw: &str, context: &ContextSnapshot) {
+        let my_gen = {
+            let mut gens = self.prefetch_gen.lock().unwrap();
+            let entry = gens.entry(session_id).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
         if raw.len() < 3 || !self.llm.is_warm() {
             return;
         }
@@ -85,13 +91,6 @@ impl EngineCore {
                 return;
             }
         }
-
-        let my_gen = {
-            let mut gens = self.prefetch_gen.lock().unwrap();
-            let entry = gens.entry(session_id).or_insert(0);
-            *entry = entry.wrapping_add(1);
-            *entry
-        };
 
         let gens_arc = self.prefetch_gen.clone();
         let llm = self.llm.clone();
@@ -153,7 +152,16 @@ impl EngineCore {
         }
     }
 
+    pub(super) fn cancel_prefetch(&self, session_id: u64) {
+        if let Ok(mut gens) = self.prefetch_gen.lock() {
+            if let Some(generation) = gens.get_mut(&session_id) {
+                *generation = generation.wrapping_add(1);
+            }
+        }
+    }
+
     pub(super) fn clear_live_cache(&self, session_id: u64) {
+        self.cancel_prefetch(session_id);
         if let Ok(mut cache) = self.live_cache.lock() {
             cache.remove(&session_id);
         }
