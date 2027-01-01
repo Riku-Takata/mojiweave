@@ -2507,3 +2507,85 @@ fn contextual_ranking_combines_agreement_and_preserves_alternatives() {
     );
     assert_eq!(best, "機械が増えた。");
 }
+
+#[test]
+fn recent_confirmed_name_wins_in_live_space_and_sentences() {
+    let (_dir, mut core, _server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data(
+        "はな\tgiven\t華\t花\nやまだ\tsurname\t山田\n".into(),
+    ));
+    core.live_convert_enabled = true;
+    core.interactive_count.store(8, Ordering::Relaxed);
+    for text in ["山田花", "山田華", "山田華"] {
+        core.profiler.record_commit(1, "yamadahana", text);
+    }
+    for (session_id, left, expected) in [(1, "山田華と山田花", "山田花"), (2, "", "山田華")] {
+        let context = ContextSnapshot { local_context: left.into(), ..Default::default() };
+        let key = |vkey, ch| core.handle(EngineRequest::KeyDown {
+            session_id, vkey, ch, shift: false, ctrl: false, alt: false,
+            context: context.clone(),
+        });
+        for ch in "yamadahana".chars() {
+            key(ch.to_ascii_uppercase() as u16, Some(ch));
+        }
+        assert_eq!(core.sessions.lock().unwrap()[&session_id].last_displayed, expected);
+        assert_eq!(display(key(VK_SPACE, None)), expected);
+        assert_eq!(
+            core.render_live_display(session_id, "yamadahanasann", 1, &context),
+            format!("{expected}さん")
+        );
+        assert_eq!(
+            core.restore_names_with_context("yamadahanasan", "山田華さん", &context),
+            format!("{expected}さん")
+        );
+    }
+}
+
+#[test]
+fn alternative_family_boundaries_are_available_in_space_and_context() {
+    let (_dir, mut core, server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data(concat!(
+        "おり\tgiven\t織\n",
+        "しおり\tgiven\t栞\n",
+        "たなか\tsurname\t田中\n",
+        "たなかし\tsurname\t田中志\n",
+    ).into()));
+    let context = ContextSnapshot { local_context: "田中栞さん".into(), ..Default::default() };
+    assert_eq!(core.lexicon.recent_spelling("たなかしおり", &context).as_deref(), Some("田中栞"));
+    let reply = reply_once(server, "たなかしおり");
+    send_str(&core, 1, "tanakashiori");
+    send_vk(&core, 1, VK_SPACE);
+    reply.join().unwrap();
+    let sessions = core.sessions.lock().unwrap();
+    let candidates = &sessions[&1].clauses[0].candidates;
+    assert!(candidates.iter().any(|c| c.text == "田中栞"));
+    assert!(candidates.iter().any(|c| c.text == "田中志織"));
+}
+
+#[test]
+fn unique_person_prefix_requires_a_matching_particle_and_keeps_other_clauses() {
+    let (_dir, mut core, _server) = offline_core();
+    core.lexicon = Arc::new(Lexicon::from_data(concat!(
+        "たなか\tsurname\t田中\n",
+        "たなかしおり\tperson\t田中栞\n",
+        "ほんだな\tword\t本棚\n",
+        "やまだはな\tperson\t山田華\t山田花\n",
+    ).into()));
+    assert_eq!(core.name_prefix_repair("たなかさんは", "たなかさんは"), Some(("たなか".len(), "田中")));
+    assert_eq!(core.name_prefix_repair("たなかさんは", "田中さんは"), None);
+    assert_eq!(core.name_prefix_repair("たなかは", "たなかは"), None);
+    let text = "田中潮里の本棚";
+    assert_eq!(
+        core.name_prefix_repair("たなかしおりのほんだなを", text),
+        Some(("田中潮里".len(), "田中栞"))
+    );
+    let mut clauses: Vec<_> = ["田中", "潮里", "の", "本棚"].into_iter().map(|text| {
+        ClauseState::new(protocol::Candidate { text: text.into(), label: CandidateKind::AiBest, learned: false })
+    }).collect();
+    core.repair_displayed_name("tanakashiorinohondanawo", &mut clauses);
+    assert_eq!(clauses.iter().map(ClauseState::current_text).collect::<Vec<_>>(), ["田中栞", "の", "本棚"]);
+    assert_eq!(clauses[0].candidates[1].text, "田中潮里");
+    for reading in ["やまだはなのほん", "たなかしおりがほん", "たなかしおりだけ"] {
+        assert_eq!(core.name_prefix_repair(reading, text), None);
+    }
+}

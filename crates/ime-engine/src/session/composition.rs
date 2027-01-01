@@ -228,7 +228,6 @@ impl EngineCore {
         displayed: &str,
     ) -> Vec<ClauseState> {
         if names_only
-            || (prefixes.is_empty() && standalone_term(raw).is_none())
             || self.snippets.private_values().contains_in(raw)
             || !self
                 .snippets
@@ -236,6 +235,11 @@ impl EngineCore {
                 .is_empty()
         {
             return self.build_initial_clauses(context, raw, names_only, Some(live));
+        }
+        if prefixes.is_empty() && standalone_term(raw).is_none() {
+            let mut clauses = self.build_initial_clauses(context, raw, false, Some(live));
+            self.repair_displayed_name(raw, &mut clauses);
+            return clauses;
         }
         let mut prefixes = prefixes;
         let mut reconsidered = false;
@@ -307,7 +311,49 @@ impl EngineCore {
                 clauses.extend(converted);
             }
         }
+        self.repair_displayed_name(raw, &mut clauses);
         clauses
+    }
+
+    pub(super) fn repair_displayed_name(&self, raw: &str, clauses: &mut Vec<ClauseState>) {
+        // A punctuation boundary can split a name across frozen previews.
+        // Match against the complete display and keep the untouched suffix clauses.
+        if !raw.bytes().all(|b| b.is_ascii_lowercase() || b".,!?".contains(&b))
+            || clauses.iter().any(|clause| clause.candidates.first().is_some_and(|c| c.learned))
+        {
+            return;
+        }
+        let joined: String = clauses.iter().map(ClauseState::current_text).collect();
+        let Some((end, name)) = self.name_prefix_repair(&romaji_to_hiragana(raw), &joined) else {
+            return;
+        };
+        #[cfg(test)]
+        super::convert::BEFORE_NAME_REPAIR.set(Some(joined.clone()));
+        let mut remaining = end;
+        for (index, clause) in clauses.iter().enumerate() {
+            let text = clause.current_text();
+            if remaining > text.len() {
+                remaining -= text.len();
+                continue;
+            }
+            let replacement = format!("{name}{}", &text[remaining..]);
+            let mut first = ClauseState::new(Candidate {
+                text: replacement,
+                label: CandidateKind::Kanji,
+                learned: false,
+            });
+            if index == 0 {
+                for original in &clause.candidates {
+                    first.push_unique(original.text.clone(), original.label.clone());
+                }
+            } else {
+                let original: String = clauses[..=index].iter().map(ClauseState::current_text).collect();
+                first.push_unique(original, CandidateKind::AiBest);
+            }
+            first.fetched_alts = true;
+            clauses.splice(..=index, [first]);
+            break;
+        }
     }
 }
 

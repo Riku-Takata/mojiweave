@@ -305,20 +305,22 @@ impl Lexicon {
     // Prefer the longest matching family name. Require two kana per part
     // to avoid treating a trailing particle as a given name.
     pub fn split_name(&self, reading: &str) -> Option<(Vec<&str>, Vec<&str>)> {
+        self.name_splits(reading).next()
+    }
+
+    pub fn name_splits<'a: 'b, 'b>(&'a self, reading: &'b str)
+        -> impl Iterator<Item = (Vec<&'a str>, Vec<&'a str>)> + 'b
+    {
         let len = reading.chars().count();
-        if !(4..=16).contains(&len) {
-            return None;
-        }
-        for (i, _) in reading.char_indices().rev().skip(1).take(len - 3) {
+        let count = if (4..=16).contains(&len) { len - 3 } else { 0 };
+        reading.char_indices().rev().skip(1).take(count).filter_map(move |(i, _)| {
             let surnames = self.lookup(&reading[..i], "surname");
-            if !surnames.is_empty() {
-                let given = self.lookup(&reading[i..], "given");
-                if !given.is_empty() {
-                    return Some((surnames, given));
-                }
+            if surnames.is_empty() {
+                return None;
             }
-        }
-        None
+            let given = self.lookup(&reading[i..], "given");
+            (!given.is_empty()).then_some((surnames, given))
+        })
     }
 
     /// Find the split supported by the selected spelling, even when a longer

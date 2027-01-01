@@ -47,7 +47,7 @@ impl EngineCore {
         } else {
             None
         };
-        if let Some(top) = self.profiler.lookup_exact(raw, private).into_iter().next() {
+        if let Some(top) = self.ranked_learned(raw, reading, context, private).into_iter().next() {
             if self.lexicon.matches_name(reading, &top)
                 || (local.is_some() && (top == reading
                     || self.lexicon.lookup(reading, "word").contains(&top.as_str())))
@@ -264,7 +264,7 @@ impl EngineCore {
                                 learned.trim_end_matches(|c: char| !c.is_ascii_alphabetic()),
                             )
                         {
-                            return self.restore_names(raw, &correction.apply(&entry.converted_prefix));
+                            return self.restore_names_with_context(raw, &correction.apply(&entry.converted_prefix), context);
                         }
                     }
                 }
@@ -287,7 +287,7 @@ impl EngineCore {
                 .and_then(|mut cache| cache.get(&key).map(|(segments, _)| segments.concat()));
             if let Some(text) = prefetched {
                 if Self::is_complete_live_result(&literal, &text) {
-                    return self.restore_names(raw, &correction.apply(&text));
+                    return self.restore_names_with_context(raw, &correction.apply(&text), context);
                 }
             }
         }
@@ -295,7 +295,7 @@ impl EngineCore {
             if let Some(entry) = cache.get(&session_id) {
                 if entry.generation == generation && !entry.raw_prefix.is_empty() {
                     if entry.raw_prefix == raw {
-                        return self.restore_names(raw, &correction.apply(&entry.converted_prefix));
+                        return self.restore_names_with_context(raw, &correction.apply(&entry.converted_prefix), context);
                     }
                     // Only stitch a prefix with a new tail if the prefix ended at a safe
                     // clause/particle boundary so mid-word predictions never duplicate syllables.
@@ -305,7 +305,7 @@ impl EngineCore {
                     {
                         // Keep the full input's Japanese/English classification for the tail.
                         if let Some(tail) = preview.strip_prefix(&prefix_kana) {
-                            return self.restore_names(raw, &format!("{}{}", entry.converted_prefix, tail));
+                            return self.restore_names_with_context(raw, &format!("{}{}", entry.converted_prefix, tail), context);
                         }
                     }
                 }
@@ -316,10 +316,10 @@ impl EngineCore {
                 return phrase;
             }
             if let Some(partial) = self.lexicon.partial_preview(&preview) {
-                return self.restore_names(raw, &partial);
+                return self.restore_names_with_context(raw, &partial, context);
             }
         }
-        self.restore_names(raw, &preview)
+        self.restore_names_with_context(raw, &preview, context)
     }
 
     /// Spawns a non-blocking background `zenz-v3.2-small` (~35-50ms) live kanji conversion
