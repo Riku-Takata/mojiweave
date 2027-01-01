@@ -1,4 +1,4 @@
-use super::state::{ClauseState, SessionState, FALLBACK_WAIT};
+use super::state::{split_punctuation, ClauseState, SessionState, FALLBACK_WAIT};
 use super::EngineCore;
 use crate::romaji::{
     canonical_acronym, inline_term, is_ascii_literal, romaji_to_hiragana, smart_live_preview,
@@ -241,25 +241,40 @@ impl EngineCore {
             self.repair_displayed_name(raw, &mut clauses);
             return clauses;
         }
-        let mut prefixes = prefixes;
-        let mut reconsidered = false;
-        // A punctuation keystroke can freeze the visible preview. On explicit Space
-        // reconsider the last Japanese sentence together with its punctuation.
-        if !context.left_context.is_empty() && self.live_convert_enabled {
-            if let Some(last) = prefixes.last() {
-                let start = prefixes.iter().rev().nth(1).map_or(0, |part| part.end);
-                let body = &raw[start..last.end];
-                let suffix = &raw[last.end..];
-                if last.converted && !body.is_empty()
-                    && body.bytes().all(|b| b.is_ascii_lowercase())
-                    && !suffix.is_empty() && suffix.bytes().all(|b| b".,!?".contains(&b))
-                    && standalone_term(body).is_none()
-                {
-                    prefixes.pop();
-                    reconsidered = true;
+        let mut deadline = Instant::now() + FALLBACK_WAIT;
+        // A punctuation key freezes the preview before the full reading has
+        // been converted. Recheck a single Japanese sentence as one request.
+        let (body, suffix) = split_punctuation(raw);
+        let review = self.live_convert_enabled
+            && !suffix.is_empty()
+            && !prefixes.is_empty()
+            && prefixes.iter().all(|part| !part.display.is_ascii())
+            && body.bytes().all(|b| b.is_ascii_lowercase() || b == b',')
+            && body.split(',').all(|piece| standalone_term(piece).is_none())
+            && !displayed.chars().any(|ch| ch.is_ascii_alphanumeric());
+        if review {
+            let kana = romaji_to_hiragana(raw);
+            if kana.chars().count() <= WINDOW_KANA && !kana.chars().any(|ch| ch.is_ascii_alphabetic()) {
+                let mut clauses = self.build_clauses_until(context, raw, false, None, Some(deadline));
+                let result: String = clauses.iter().map(ClauseState::current_text).collect();
+                let complete = Self::is_complete_live_result(&kana, &result)
+                    && result.matches('、').count() == kana.matches('、').count()
+                    && !result.chars().any(|ch| ch.is_ascii_alphanumeric())
+                    && (result != kana || displayed == kana);
+                #[cfg(test)]
+                super::convert::SENTENCE_REVIEW.set(Some(complete));
+                if complete {
+                    if let [one] = clauses.as_mut_slice() {
+                        one.push_unique(displayed.to_owned(), CandidateKind::Kanji);
+                    }
+                    self.repair_displayed_name(raw, &mut clauses);
+                    return clauses;
                 }
+                // Use the existing frozen pieces without starting another request.
+                deadline = Instant::now();
             }
         }
+        let mut prefixes = prefixes;
         let tail = &raw[prefixes.last().map_or(0, |p| p.end)..];
         prefixes.push(Prefix {
             end: raw.len(),
@@ -272,7 +287,6 @@ impl EngineCore {
         });
         let mut clauses = Vec::new();
         let mut start = 0;
-        let deadline = Instant::now() + FALLBACK_WAIT;
         for part in prefixes {
             let piece = &raw[start..part.end];
             start = part.end;
@@ -288,26 +302,13 @@ impl EngineCore {
                 clauses.push(clause);
             } else {
                 let session = (start == raw.len()).then_some(live);
-                let mut converted = self.build_clauses_until(
+                let converted = self.build_clauses_until(
                     context,
                     piece,
                     false,
                     session,
                     Some(deadline),
                 );
-                if reconsidered && session.is_some() {
-                    if let [one] = converted.as_mut_slice() {
-                        // A failed model request can leave only literal kana. Preserve
-                        // the visible spelling in that case, including punctuation.
-                        if one.current_text() == romaji_to_hiragana(piece) {
-                            let spelling = part.display;
-                            one.push_unique(spelling.clone(), CandidateKind::Kanji);
-                            if let Some(index) = one.candidates.iter().position(|c| c.text == spelling) {
-                                one.candidates[..=index].rotate_right(1);
-                            }
-                        }
-                    }
-                }
                 clauses.extend(converted);
             }
         }

@@ -165,6 +165,14 @@ def main():
         report["model_exact"] = sum(row["model_result"] and row["space"] in case[-1]
                                     for case, row in zip(inputs, rows))
     if args.people:
+        report["sentence_review"] = {
+            "attempted": sum(row["sentence_review"] is not None for row in rows),
+            "accepted": sum(row["sentence_review"] is True for row in rows),
+            "improved": sum(row["sentence_review"] is True and row["live"] not in case[-1]
+                            and row["space"] in case[-1] for case, row in zip(inputs, rows)),
+            "regressed": sum(row["sentence_review"] is True and row["live"] in case[-1]
+                             and row["space"] not in case[-1] for case, row in zip(inputs, rows)),
+        }
         report["multi_clause"] = sum(row["clause_count"] > 1 for row in rows)
         names = [(case[1], name, row) for case, row in zip(inputs, rows)
                  for name in PEOPLE[int(case[1][2:])].split()]
