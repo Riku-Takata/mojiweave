@@ -126,6 +126,14 @@ def main():
         if timings:
             report["before_llm_us_p50_p95_p99"] = percentiles(t[0] for t in timings)
             report["llm_wait_us_p50_p95_p99"] = percentiles(t[1] for t in timings)
+        # Compare the same model response before and after ranking.
+        ranked = [(row["before_ranking"], row["space"], case[-1])
+                  for case, row in zip(inputs, rows) if row["before_ranking"] is not None]
+        report["ranking_changes"] = sum(before != after for before, after, _ in ranked)
+        report["ranking_improved"] = sum(before not in forms and after in forms
+                                         for before, after, forms in ranked)
+        report["ranking_regressed"] = sum(before in forms and after not in forms
+                                          for before, after, forms in ranked)
         report["multi_clause"] = sum(row["clause_count"] > 1 for row in rows)
         report["unchanged_at_space"] = sum(row["live"] == row["space"] for row in rows)
         report["model"] = model

@@ -107,16 +107,40 @@ struct CompletionResponse {
 #[derive(Deserialize)]
 struct CompletionChoice {
     text: String,
+    logprobs: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 struct OllamaChatResponse {
     message: MessageContent,
+    logprobs: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 struct MessageContent {
     content: String,
+}
+
+/// Geometric mean of the emitted tokens' probabilities. Providers return
+/// either an array or an OpenAI-style object with a content array.
+fn token_confidence(value: Option<&serde_json::Value>) -> Option<f64> {
+    let value = value?;
+    let tokens = value.as_array().or_else(|| value.get("content")?.as_array())?;
+    let mut sum = 0.0;
+    let mut count = 0;
+    for token in tokens {
+        let text = token.get("token")?.as_str()?;
+        if text.trim().is_empty() || text.starts_with("<|") {
+            continue;
+        }
+        let probability = token.get("logprob")?.as_f64()?;
+        if !probability.is_finite() || probability > 0.0 {
+            return None;
+        }
+        sum += probability;
+        count += 1;
+    }
+    (count > 0).then(|| (sum / f64::from(count)).exp())
 }
 
 #[derive(Debug, Clone)]
@@ -286,14 +310,14 @@ impl LlmClient {
         user_prompt: &str,
         max_tokens: u32,
         stop: Option<&[&str]>,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Option<f64>), String> {
         let is_ollama_native = self
             .config
             .endpoint_url
             .trim_end_matches('/')
             .ends_with("/api/chat");
 
-        let body = if is_ollama_native {
+        let mut body = if is_ollama_native {
             let mut opts = json!({
                 "temperature": 0.0,
                 "num_predict": max_tokens,
@@ -329,6 +353,9 @@ impl LlmClient {
             obj
         };
 
+        if operation == "context_rank" && is_ollama_native {
+            body["logprobs"] = json!(true);
+        }
         let mut req = self.agent.post(&self.config.endpoint_url);
         if let Some(key) = &self.config.api_key {
             req = req.set("Authorization", &format!("Bearer {key}"));
@@ -346,7 +373,7 @@ impl LlmClient {
                 .inspect_err(|e| trace.body_error(e))
                 .map_err(|e| format!("Ollama response JSON parse failed: {e}"))?;
             trace.complete(&parsed.message.content);
-            Ok(parsed.message.content)
+            Ok((parsed.message.content, token_confidence(parsed.logprobs.as_ref())))
         } else {
             let parsed: OpenAiChatResponse = resp
                 .into_json()
@@ -359,7 +386,7 @@ impl LlmClient {
                 .map(|c| c.message.content)
                 .unwrap_or_default();
             trace.complete(&content);
-            Ok(content)
+            Ok((content, None))
         }
     }
 
@@ -396,7 +423,7 @@ impl LlmClient {
         let user_prompt = parts.join(" ");
 
         let max_tokens = ((hiragana.chars().count() as u32) * 2 + 48).clamp(64, 256);
-        let raw_content = self.post_chat(
+        let (raw_content, _) = self.post_chat(
             operation,
             &system_prompt,
             &user_prompt,
@@ -414,13 +441,13 @@ impl LlmClient {
         left: &str,
         reading: &str,
         candidates: &[String],
-    ) -> Option<ConversionResult> {
+    ) -> Option<(ConversionResult, Option<f64>)> {
         let mut prompt = format!("「{reading}」を漢字に変換してください。文脈は{left:?}です。");
         if !candidates.is_empty() {
             prompt.push_str(&format!("候補は{candidates:?}です。"));
         }
         prompt.push_str("変換結果だけを返してください。");
-        let answer = self
+        let (answer, confidence) = self
             .post_chat(
                 "context_rank",
                 concat!(
@@ -445,14 +472,17 @@ impl LlmClient {
             return None;
         }
         self.mark_warm();
-        Some(ConversionResult {
-            clauses: vec![best.to_owned()],
-            extra_candidates: candidates
-                .iter()
-                .filter(|word| word.as_str() != best)
-                .cloned()
-                .collect(),
-        })
+        Some((
+            ConversionResult {
+                clauses: vec![best.to_owned()],
+                extra_candidates: candidates
+                    .iter()
+                    .filter(|word| word.as_str() != best)
+                    .cloned()
+                    .collect(),
+            },
+            confidence,
+        ))
     }
 
     /// Generates alternative candidates for a single clause/word given surrounding text.
@@ -479,7 +509,7 @@ impl LlmClient {
         }
         fields.push(format!(r#"after="{after}""#));
         let user_prompt = fields.join(" ");
-        let raw_content = self.post_chat(
+        let (raw_content, _) = self.post_chat(
             "alternatives",
             &system_prompt,
             &user_prompt,
@@ -497,6 +527,17 @@ impl LlmClient {
         context: &ContextSnapshot,
         katakana: &str,
     ) -> Option<(String, Duration)> {
+        self.zenz_proposal(operation, context, katakana, false)
+            .map(|(text, elapsed, _)| (text, elapsed))
+    }
+
+    pub fn zenz_proposal(
+        &self,
+        operation: &'static str,
+        context: &ContextSnapshot,
+        katakana: &str,
+        scored: bool,
+    ) -> Option<(String, Duration, Option<f64>)> {
         let url = self.config.zenz_url.as_deref()?;
         if katakana.is_empty() {
             return None;
@@ -508,13 +549,16 @@ impl LlmClient {
             format!("\u{EE02}{}\u{EE00}{katakana}\u{EE01}", context.left_context)
         };
         let max_tokens = ((katakana.chars().count() as u32) * 2 + 16).clamp(48, 256);
-        let body = json!({
+        let mut body = json!({
             "model": "zenz-v3.2-small",
             "prompt": prompt,
             "temperature": 0.0,
             "max_tokens": max_tokens
         });
 
+        if scored {
+            body["logprobs"] = json!(1);
+        }
         let mut trace = crate::diagnostics::Request::new(operation);
         let resp = self
             .agent
@@ -524,12 +568,13 @@ impl LlmClient {
             .ok()?;
         let parsed: CompletionResponse =
             resp.into_json().inspect_err(|e| trace.body_error(e)).ok()?;
-        let text = parsed.choices.into_iter().next()?.text.trim().to_string();
+        let choice = parsed.choices.into_iter().next()?;
+        let text = choice.text.trim().to_string();
         trace.complete(&text);
         if text.is_empty() {
             None
         } else {
-            Some((text, started.elapsed()))
+            Some((text, started.elapsed(), token_confidence(choice.logprobs.as_ref())))
         }
     }
 }
@@ -589,6 +634,21 @@ fn parse_two_line_conversion(raw: &str, fields: &[String]) -> ConversionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_confidence_normalizes_length_and_handles_missing_data() {
+        let tokens = json!([
+            {"token":"機", "logprob":-0.2},
+            {"token":"械", "logprob":-0.8},
+            {"token":"\n", "logprob":-3.0}
+        ]);
+        let object = json!({"content": tokens});
+        let expected = (-0.5_f64).exp();
+        assert_eq!(token_confidence(Some(&tokens)), Some(expected));
+        assert_eq!(token_confidence(Some(&object)), Some(expected));
+        assert_eq!(token_confidence(None), None);
+        assert_eq!(token_confidence(Some(&json!([{"token":"機","logprob":1.0}]))), None);
+    }
 
     #[test]
     fn parses_two_line_conversion_and_alternatives() {

@@ -19,6 +19,8 @@ use super::EngineCore;
 thread_local! {
     pub(super) static CONTEXT_TIMING: std::cell::Cell<Option<(u128, u128, bool)>> =
         const { std::cell::Cell::new(None) };
+    pub(super) static BEFORE_RANKING: std::cell::Cell<Option<String>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl EngineCore {
@@ -225,6 +227,39 @@ impl EngineCore {
         vec![clause]
     }
 
+    /// Combine independent evidence for identical spellings. A model's token
+    /// confidence only applies to the text it emitted. Dictionary cost is
+    /// represented by the position in the bounded sentence search.
+    pub(super) fn rank_context_candidates(
+        best: &mut String,
+        confidence: Option<f64>,
+        alternatives: &mut Vec<String>,
+        zenz: Option<(String, Option<f64>)>,
+        dictionary: &[String],
+        suffix: &str,
+    ) {
+        let mut scored = vec![(best.clone(), 0.65 + 0.35 * confidence.unwrap_or(1.0))];
+        let mut add = |text: String, score: f64| {
+            if let Some((_, weight)) = scored.iter_mut().find(|(word, _)| word == &text) {
+                *weight += score;
+            } else if !text.is_empty() {
+                scored.push((text, score));
+            }
+        };
+        if let Some((text, confidence)) = zenz {
+            add(text, 0.5 + 0.35 * confidence.unwrap_or(0.0));
+        }
+        for (rank, word) in dictionary.iter().enumerate() {
+            add(restore_punctuation(word, suffix), 0.2 / (rank + 1) as f64);
+        }
+        for word in alternatives.drain(..) {
+            add(word, 0.0);
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        *best = scored.remove(0).0;
+        alternatives.extend(scored.into_iter().map(|(text, _)| text));
+    }
+
     fn context_candidates(&self, reading: &str, proposal: Option<&str>) -> Vec<String> {
         let mut words = Vec::new();
         let mut add = |word: String| {
@@ -428,7 +463,7 @@ impl EngineCore {
                 let llm = self.llm.clone();
                 let ctx = context.clone();
                 let input = split_punctuation(&kata).0.to_owned();
-                self.start_interactive(move || llm.convert_zenz("zenz", &ctx, &input))
+                self.start_interactive(move || llm.zenz_proposal("zenz", &ctx, &input, contextual))
             } else {
                 None
             };
@@ -439,7 +474,7 @@ impl EngineCore {
                     .min(std::time::Duration::from_millis(120));
                 zenz_res = zenz.as_ref().and_then(|rx| rx.recv_timeout(wait).ok().flatten());
                 let proposal = zenz_res.as_ref()
-                    .map(|(text, _)| split_punctuation(text).0)
+                    .map(|(text, _, _)| split_punctuation(text).0)
                     .filter(|text| !text.is_empty() && !private.contains_in(text));
                 let mut words = self.context_candidates(&reading, proposal);
                 // A context-free prefetch can suggest a spelling, but cannot decide
@@ -472,15 +507,15 @@ impl EngineCore {
                         &model_body,
                         &reading,
                         &profile_snippet,
-                    ).ok().map(|(result, _)| result)
+                    ).ok().map(|(result, _)| (result, None))
                 };
-                if let Some(mut res) = result {
+                if let Some((mut res, confidence)) = result {
                     if !res.clauses.is_empty() {
                         Self::normalize_model_result(&lexicon, &reading, &model_suffix, &mut res);
                         let result = (res.clauses, res.extra_candidates);
                         if contextual {
                             // The contextual answer belongs to this request, not the short-tail cache.
-                            return Some(result);
+                            return Some((result, confidence));
                         }
                         if let Ok(mut cache) = cache.lock() {
                             cache.insert(key, result);
@@ -529,12 +564,12 @@ impl EngineCore {
                     ranked.is_some(),
                 )));
             }
-            let (segments, extra_candidates) = if contextual {
+            let ((mut segments, mut extra_candidates), confidence) = if contextual {
                 ranked.unwrap_or_default()
             } else {
-                self.conversion_cache.lock().ok()
+                (self.conversion_cache.lock().ok()
                     .and_then(|mut cache| cache.get(&cache_key).cloned())
-                    .unwrap_or_default()
+                    .unwrap_or_default(), None)
             };
 
             if contextual && zenz_res.is_none() {
@@ -549,20 +584,22 @@ impl EngineCore {
                 });
             }
             if let Some(key) = context_key {
-                if !segments.is_empty() {
-                    let mut alternatives = extra_candidates.clone();
-                    if let Some((text, _)) = &zenz_res {
-                        let text = restore_punctuation(text, suffix);
-                        if !alternatives.contains(&text) && segments[0] != text {
-                            alternatives.push(text);
-                        }
-                    }
+                if let [best] = segments.as_mut_slice() {
+                    let zenz = zenz_res.as_ref().map(|(text, _, score)| {
+                        (restore_punctuation(text, suffix), *score)
+                    });
+                    let dictionary = self.lexicon.sentence_candidates(split_punctuation(&hira).0);
+                    #[cfg(test)]
+                    BEFORE_RANKING.set(Some(best.clone()));
+                    Self::rank_context_candidates(
+                        best, confidence, &mut extra_candidates, zenz, &dictionary, suffix,
+                    );
                     if let Ok(mut cache) = self.contextual_cache.lock() {
-                        cache.insert(key, (segments.clone(), alternatives));
+                        cache.insert(key, (segments.clone(), extra_candidates.clone()));
                     }
                 }
             }
-            if let Some((zenz_text, elapsed)) = &zenz_res {
+            if let Some((zenz_text, elapsed, _)) = &zenz_res {
                 println!(
                     "[ZENZ] kata=\"{kata}\" -> \"{zenz_text}\" ({} ms)",
                     elapsed.as_millis()
@@ -571,7 +608,7 @@ impl EngineCore {
             (
                 segments,
                 extra_candidates,
-                zenz_res.map(|(text, elapsed)| (restore_punctuation(&text, suffix), elapsed)),
+                zenz_res.map(|(text, elapsed, _)| (restore_punctuation(&text, suffix), elapsed)),
             )
         };
 

@@ -2481,3 +2481,29 @@ fn live_preview_reuses_only_the_matching_contextual_result() {
     }
     assert_eq!(core.contextual_cache.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn contextual_ranking_combines_agreement_and_preserves_alternatives() {
+    let mut best = "機会が増えた。".to_owned();
+    let mut alternatives = vec!["機械が増えた。".into(), "機械が増えた。".into()];
+    let dictionary = vec!["機械が増えた".to_owned(), "機会が増えた".to_owned()];
+    EngineCore::rank_context_candidates(
+        &mut best,
+        Some(0.25),
+        &mut alternatives,
+        Some(("機械が増えた。".into(), Some(0.95))),
+        &dictionary,
+        "。",
+    );
+    assert_eq!(best, "機械が増えた。");
+    assert_eq!(alternatives, ["機会が増えた。"]);
+    EngineCore::rank_context_candidates(
+        &mut best,
+        None,
+        &mut alternatives,
+        Some(("機会が増えた。".into(), None)),
+        &dictionary,
+        "。",
+    );
+    assert_eq!(best, "機械が増えた。");
+}
