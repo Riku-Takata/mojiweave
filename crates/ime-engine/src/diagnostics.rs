@@ -235,8 +235,9 @@ pub fn build_issue_report(
         }
     };
     out.push_str(&format!(
-        "- Dictionaries: lexicon=`{}`, emoticon=`{}`, emoji=`{}`\n",
+        "- Dictionaries: lexicon=`{}`, preview=`{}`, emoticon=`{}`, emoji=`{}`\n",
         present("lexicon.tsv"),
+        present("preview.tsv"),
         present("emoticon.tsv"),
         present("emoji_data.tsv")
     ));
@@ -333,7 +334,13 @@ mod tests {
             interval_secs: 60,
         };
 
+        let data = dir.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("lexicon.tsv"), "").unwrap();
         let report = build_issue_report(dir.path(), &llm_cfg, &sync_cfg);
+        assert!(report.contains("lexicon=`present`, preview=`missing`"));
+        fs::write(data.join("preview.tsv"), "じどう\t自動\n").unwrap();
+        assert!(build_issue_report(dir.path(), &llm_cfg, &sync_cfg).contains("preview=`present`"));
         assert!(report.contains("gemma4:12b"));
         assert!(report.contains("remote-https"));
         assert!(!report.contains("secret-host"));
