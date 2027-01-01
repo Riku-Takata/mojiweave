@@ -512,6 +512,11 @@ impl EngineCore {
             };
             clause.push_unique_learned(text, CandidateKind::AiBest);
         }
+        if body.bytes().all(|b| b.is_ascii_lowercase()) {
+            if let Some(word) = self.lexicon.recent_spelling(reading, context) {
+                clause.push_unique(restore_punctuation(&word, suffix), CandidateKind::Kanji);
+            }
+        }
         for person in people {
             clause.push_unique(person.into(), CandidateKind::Kanji);
         }
@@ -528,7 +533,7 @@ impl EngineCore {
             clause.push_unique(self.restore_names(raw, &text), CandidateKind::Kanji);
         }
         if self.live_convert_enabled && body.bytes().all(|b| b.is_ascii_lowercase()) {
-            if let Some(word) = self.lexicon.short_preview(reading) {
+            if let Some(word) = self.lexicon.short_preview(reading).or_else(|| self.lexicon.phrase_preview(reading)) {
                 clause.push_unique(restore_punctuation(&word, suffix), CandidateKind::Kanji);
             }
         }
@@ -558,7 +563,14 @@ impl EngineCore {
             clause.push_unique(em, CandidateKind::Kanji);
         }
         if preserve_preview {
+            let suggest = !preview.is_ascii();
             clause.push_unique(preview, CandidateKind::RawAscii);
+            // A speculative repair must not replace an existing live or literal candidate.
+            if suggest {
+                for word in self.lexicon.spelling_repairs(body, reading) {
+                    clause.push_unique(restore_punctuation(&word, suffix), CandidateKind::Kanji);
+                }
+            }
         } else {
             clause.push_unique(hira.clone(), CandidateKind::Hiragana);
             clause.push_unique(literal, CandidateKind::Hiragana);

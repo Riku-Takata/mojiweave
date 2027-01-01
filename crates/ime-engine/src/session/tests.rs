@@ -754,10 +754,12 @@ fn legacy_profile_and_context_are_filtered_before_http_and_storage() {
             app_name: Some("TextEdit".into()),
             left_context: format!("連絡先 {PRIVATE} です"),
             window_title: Some(format!("下書き {PRIVATE}")),
+            local_context: "LOCAL_ONLY_MARKER".into(),
             caret_rect: None,
         },
     });
     let body = reply.join().unwrap();
+    assert!(!body.contains("LOCAL_ONLY_MARKER"));
     assert!(!body.contains(PRIVATE) && !body.contains("OldEditor"));
     assert!(body.contains("仕事") && body.contains("TextEdit"));
     assert!(
@@ -772,6 +774,7 @@ fn legacy_profile_and_context_are_filtered_before_http_and_storage() {
     for file in ["train.jsonl", "sft", "dpo"] {
         let contents = fs::read_to_string(path.join(file)).unwrap();
         assert!(!contents.contains(PRIVATE));
+        assert!(!contents.contains("LOCAL_ONLY_MARKER"));
         assert!(contents.contains("コミット"));
     }
 }
@@ -2188,3 +2191,40 @@ mod portable_recovery {
 }
 
 mod quality;
+
+#[test]
+fn local_context_ranks_exact_homophones_for_live_and_space_without_learning() {
+    let (_dir, mut core, _server) = offline_core();
+    let mut lex = Lexicon::from_data("しこう\tword\t思考\t試行\n".into());
+    lex.load_preview("しこう\t思考\n");
+    core.lexicon = Arc::new(lex);
+    core.live_convert_enabled = true;
+    core.interactive_count.store(8, Ordering::Relaxed);
+    for (session_id, left, expected) in [(1, "試行の結果", "試行"), (2, "", "思考")] {
+        let key = |vkey, ch| core.handle(EngineRequest::KeyDown {
+            session_id, vkey, ch, shift: false, ctrl: false, alt: false,
+            context: ContextSnapshot { local_context: left.into(), ..Default::default() },
+        });
+        for ch in "shikou".chars() {
+            key(ch.to_ascii_uppercase() as u16, Some(ch));
+        }
+        assert_eq!(core.sessions.lock().unwrap()[&session_id].last_displayed, expected);
+        assert_eq!(display(key(VK_SPACE, None)), expected);
+    }
+}
+
+#[test]
+fn space_offers_a_repair_after_the_original_preview() {
+    let (_dir, mut core, _server) = offline_core();
+    let mut lex = Lexicon::default();
+    lex.load_preview("しんぶんしゃ\t新聞社\n");
+    core.lexicon = Arc::new(lex);
+    core.live_convert_enabled = true;
+    core.interactive_count.store(8, Ordering::Relaxed);
+    send_str(&core, 1, "shinnbunnxsha");
+    let original = core.sessions.lock().unwrap()[&1].last_displayed.clone();
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), original);
+    let sessions = core.sessions.lock().unwrap();
+    let candidates = &sessions[&1].clauses[0].candidates;
+    assert!(candidates.iter().skip(1).any(|c| c.text == "新聞社"));
+}

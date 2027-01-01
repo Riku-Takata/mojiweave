@@ -55,3 +55,22 @@ Ollama の `gemma4:12b`（ローカル 11434 番）と zenz（ローカル 8081 
 Windows での実モデル検証では、`kyouhaOSdemojiwonyuuryokusuru` が Space 後に「今日はOS絵文字を入力する」になりました。オフラインでは同じ誤候補を意図的に注入して、取消後に残るかを検査しています。モデルがその誤候補を自発的に出すかは実モデル検証の対象です。
 
 これらは不具合を見つけやすいように選んだ条件です。1つの原因で多数のケースが失敗することがあります。照合率は日常入力全体の正答率を表しません。
+
+## 公開問題集の再生
+
+[Capitata / IME Benchmark system](https://github.com/Capitata-dev/ime-benchmark-system/tree/8f090228dc45e43ff7456a489544da1457d12e40) の cycle 3 を使用します。独自問題は CC BY 4.0、AJIMEE は CC BY-SA 3.0、Mozc は BSD-3-Clause です。問題集を別途取得し、問題や正答を辞書や学習データには取り込みません。
+
+```sh
+git clone https://github.com/Capitata-dev/ime-benchmark-system ../ime-benchmark-system
+git -C ../ime-benchmark-system checkout --detach 8f090228dc45e43ff7456a489544da1457d12e40
+python3 scripts/benchmark_ime.py ../ime-benchmark-system --output japanese.json
+python3 scripts/benchmark_ime.py ../ime-benchmark-system --mixed --output mixed.json
+```
+
+生成済みの lexicon.tsv と preview.tsv があるディレクトリを --data で指定できます。既定値は data/ です。Workspace tests を手動実行すると辞書を公開データから生成し、集計だけを成果物に保存します。辞書のハッシュが違う結果は区別してください。
+
+- 日本語2,298問と英字混在の空白なし1,137問を別々に集計します。同一セット内で打鍵・前文・正答群がすべて等しい重複だけを除きます。
+- 空の一時プロファイルで1打鍵ずつ入力します。正答をエンジンに渡さず、入力直後の表示と Space 直後の表示を許容表記のいずれかと完全一致で比較します。複数文節では全文候補リストがないため、上位5件の集計にも第一候補だけを使います。
+- empty_updates は入力の途中で表示が空だった打鍵数です。遅延は Rust エンジン内の処理時間で、UI と IPC は含みません。
+- 既定では推論を無効化します。--models は既存の評価と同じループバック上の Ollama と Zenz に公開問題を送信します。90ms 間隔で打鍵し、最終打鍵から約450ms後に Space を押します。モデル起動時の疎通失敗はエラーにします。
+- Windows の公式ランナーによる確定後の評価や、表記揺れの判定 A を含む公開スコアとは直接比較できません。公開問題は開発用の観測値として扱い、汎化性能の確認には未使用の問題を別に用意します。

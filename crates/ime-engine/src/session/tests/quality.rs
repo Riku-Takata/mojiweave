@@ -188,15 +188,7 @@ fn models() {
         std::env::var_os("MOJIWEAVE_QUALITY_OUTPUT").is_some(),
         "use scripts/evaluate_quality.py --models to opt in"
     );
-    let config = LlmConfig {
-        endpoint_url: "http://127.0.0.1:11434/api/chat".into(),
-        model: "gemma4:12b".into(),
-        zenz_url: Some("http://127.0.0.1:8081/v1/completions".into()),
-        api_key: None,
-        timeout_ms: 8000,
-    };
-    let (_dir, mut engine) = isolated_core(config, r#"{"snippets":{}}"#);
-    engine.live_convert_enabled = true;
+    let (_dir, engine) = loopback_core();
     let mut report = Report::default();
     let ctx = ContextSnapshot::default();
     engine.llm.preload_now();
@@ -239,4 +231,115 @@ fn models() {
         engine.handle(EngineRequest::Reset { session_id: id });
     }
     report.save();
+}
+
+#[test]
+#[ignore = "scripts/benchmark_ime.py supplies the public cases and dictionaries"]
+fn public_replay() {
+    let path = |key| std::path::PathBuf::from(std::env::var_os(key).unwrap());
+    let data = path("MW_BENCH_DATA");
+    let mut lex = Lexicon::from_data(fs::read_to_string(data.join("lexicon.tsv")).unwrap());
+    lex.load_preview(&fs::read_to_string(data.join("preview.tsv")).unwrap());
+    let models = std::env::var("MW_BENCH_MODE").as_deref() == Ok("loopback");
+    let (_dir, mut core, _server) = if models {
+        let (dir, core) = loopback_core();
+        core.llm.preload_now();
+        let ctx = ContextSnapshot::default();
+        core.llm
+            .convert_zenz("quality", &ctx, "カナ")
+            .expect("zenz unavailable");
+        core.llm
+            .convert_segmented("quality", &ctx, "kana", "かな", "")
+            .expect("Ollama unavailable");
+        (dir, core, None)
+    } else {
+        let (dir, core, server) = offline_core();
+        // Exercise normal no-model fallback without blocking on a mock HTTP timeout.
+        core.interactive_count.store(8, Ordering::Relaxed);
+        (dir, core, Some(server))
+    };
+    core.live_convert_enabled = true;
+    core.lexicon = Arc::new(lex);
+    let mut rows = Vec::new();
+    for (i, line) in fs::read_to_string(path("MW_BENCH_KEYS"))
+        .unwrap()
+        .lines()
+        .enumerate()
+    {
+        let (raw, left) = line.split_once('\t').unwrap();
+        let id = i as u64 + 1;
+        let key = |vkey, ch| {
+            core.handle(EngineRequest::KeyDown {
+                session_id: id,
+                vkey,
+                ch,
+                shift: false,
+                ctrl: false,
+                alt: false,
+                context: ContextSnapshot {
+                    left_context: if vkey == VK_SPACE {
+                        left.to_owned()
+                    } else {
+                        String::new()
+                    },
+                    local_context: left.to_owned(),
+                    ..Default::default()
+                },
+            })
+        };
+        let mut times = Vec::new();
+        let mut empty_updates = 0;
+        for ch in raw.chars() {
+            let now = Instant::now();
+            key(ch.to_ascii_uppercase() as u16, Some(ch));
+            times.push(now.elapsed().as_micros());
+            if shown(&core, id).is_empty() {
+                empty_updates += 1;
+            }
+            if models {
+                std::thread::sleep(Duration::from_millis(90));
+            }
+        }
+        let live = shown(&core, id);
+        if models {
+            std::thread::sleep(Duration::from_millis(360));
+        }
+        let now = Instant::now();
+        let space = match key(VK_SPACE, None) {
+            EngineResponse::UpdateComposition { display_text, .. } => display_text,
+            _ => String::new(),
+        };
+        let elapsed = now.elapsed().as_micros();
+        let mut choices = vec![space.clone()];
+        {
+            let sessions = core.sessions.lock().unwrap();
+            let clauses = &sessions[&id].clauses;
+            if let [one] = clauses.as_slice() {
+                choices = one
+                    .candidates
+                    .iter()
+                    .take(5)
+                    .map(|c| c.text.clone())
+                    .collect();
+            }
+        }
+        rows.push(
+            json!({"live":live,"space":space,"choices":choices,"key_us":times,"empty":empty_updates,"space_us":elapsed}),
+        );
+        core.handle(EngineRequest::Reset { session_id: id });
+    }
+    fs::write(path("MW_BENCH_RESULTS"), serde_json::to_vec(&rows).unwrap()).unwrap();
+}
+
+fn loopback_core() -> (TempDir, EngineCore) {
+    let config = LlmConfig {
+        endpoint_url: "http://127.0.0.1:11434/api/chat".into(),
+        model: "gemma4:12b".into(),
+        zenz_url: Some("http://127.0.0.1:8081/v1/completions".into()),
+        api_key: None,
+        timeout_ms: 8000,
+    };
+    let (dir, mut engine) = isolated_core(config, r#"{"snippets":{}}"#);
+    engine.live_convert_enabled = true;
+    (dir, engine)
 }

@@ -80,6 +80,7 @@ impl TextService_Impl {
             st.active_edits = Rc::new(Cell::new(true));
             st.consumed_keys.clear();
             st.composing = false;
+            st.local_context.clear();
             st.has_undoable_commit = false;
             let session_id = st.session_id;
             let _ = st.pipe.send(&EngineRequest::Reset { session_id });

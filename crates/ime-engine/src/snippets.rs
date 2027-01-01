@@ -26,6 +26,9 @@ impl PrivateValues {
     }
 
     pub fn clear_sensitive_fields(&self, context: &mut ContextSnapshot) {
+        if self.contains_in(&context.local_context) {
+            context.local_context.clear();
+        }
         if self.contains_in(&context.left_context) {
             context.left_context.clear();
         }

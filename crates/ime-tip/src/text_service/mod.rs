@@ -44,6 +44,7 @@ struct State {
     thread_mgr: Option<ITfThreadMgr>,
     client_id: u32,
     composing: bool,
+    local_context: String,
     has_undoable_commit: bool,
     input_attr_atom: u32,
     target_attr_atom: u32,
@@ -61,6 +62,7 @@ impl Default for State {
             thread_mgr: None,
             client_id: 0,
             composing: false,
+            local_context: String::new(),
             has_undoable_commit: false,
             input_attr_atom: 0,
             target_attr_atom: 0,
@@ -212,6 +214,12 @@ impl TextService {
         let alt = is_key_down(VK_MENU.0 as i32);
         let ch = vkey_to_char(vkey, lparam);
 
+        // Request the pre-mark text once. Do not hold a RefCell borrow during a TSF callback.
+        let starting = !self.state.borrow().composing && ch.is_some() && !ctrl && !alt;
+        if starting {
+            let snapshot = self.read_context_snapshot(context).0;
+            self.state.borrow_mut().local_context = snapshot;
+        }
         let (left_context, caret_rect, window_title) = if vkey == VK_SPACE.0 || vkey == VK_TAB.0 {
             let (lc, cr) = self.read_context_snapshot(context);
             (lc, cr, foreground_window_title())
@@ -241,12 +249,17 @@ impl TextService {
                 alt,
                 context: ContextSnapshot {
                     left_context,
+                    local_context: st.local_context.clone(),
                     app_name,
                     window_title,
                     caret_rect,
                 },
             };
-            st.pipe.send(&req)
+            let response = st.pipe.send(&req);
+            if !matches!(&response, Some(EngineResponse::UpdateComposition { .. })) {
+                st.local_context.clear();
+            }
+            response
         };
 
         match response {
@@ -395,6 +408,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             st.thread_mgr = Some(thread_mgr.clone());
             st.client_id = tid;
             st.composing = false;
+            st.local_context.clear();
             st.has_undoable_commit = false;
             st.input_attr_atom = input_atom;
             st.target_attr_atom = target_atom;
@@ -564,6 +578,7 @@ impl ITfCompositionSink_Impl for TextService_Impl {
         let sid = st.session_id;
         let _ = st.pipe.send(&EngineRequest::Reset { session_id: sid });
         st.composing = false;
+        st.local_context.clear();
         self.composition.borrow_mut().take();
         Ok(())
     }

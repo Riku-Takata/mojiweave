@@ -9,6 +9,7 @@ final class AiImeInputController: IMKInputController {
 
     private let compositionLock = CompositionLock()
     private var composing = false
+    private var localContext = ""
     private var page = CandidatePage()
 
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
@@ -22,6 +23,7 @@ final class AiImeInputController: IMKInputController {
     // Commit only if the original mark still exists. A host may already
     // have committed it or switched to another text field.
     private func finishMarkedText() {
+        localContext = ""
         guard composing else { return }
         composing = false
         let text = ipc.markedText
@@ -144,7 +146,7 @@ final class AiImeInputController: IMKInputController {
         // Ctrl+Backspace (keyCode 51) -> Undo last commit
         if ctrl && !shift && event.keyCode == 51 && !composing {
             guard compositionLock.acquire() else { return false }
-            defer { if !composing { compositionLock.release() } }
+            defer { if !composing { localContext = ""; compositionLock.release() } }
             if let resp = ipc.send(["UndoLastCommit": ["session_id": sessionId]]),
                let undo = resp["UndoCommit"] as? [String: Any],
                let restore = undo["restore_display"] as? String {
@@ -179,6 +181,17 @@ final class AiImeInputController: IMKInputController {
         defer { if !composing { compositionLock.release() } }
         let appName = NSWorkspace.shared.frontmostApplication?.localizedName
         var leftContext = ""
+        // Capture once before the first mark, never including the mark itself.
+        // Keep this separate from the existing Space-only model context.
+        if !composing {
+            localContext = ""
+            let sel = textClient.selectedRange()
+            if sel.location != NSNotFound && sel.location > 0 && sel.length == 0 {
+                let len = min(sel.location, 60)
+                let range = NSRange(location: sel.location - len, length: len)
+                localContext = textClient.attributedSubstring(from: range)?.string ?? ""
+            }
+        }
         if vk == 0x20 {
             let sel = textClient.selectedRange()
             if sel.location != NSNotFound && sel.location > 0 {
@@ -200,6 +213,7 @@ final class AiImeInputController: IMKInputController {
                 "alt": false,
                 "context": [
                     "left_context": leftContext,
+                    "local_context": localContext,
                     "app_name": appName as Any,
                     "window_title": NSNull(),
                     "caret_rect": NSNull()
