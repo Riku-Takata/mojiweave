@@ -97,3 +97,7 @@ python3 scripts/benchmark_ime.py ../ime-benchmark-system --context-model gemma4:
 ローカルの Ollama に指定したモデルを読み込んで、c3_jactx の200問を再生します。入力中は辞書のみを使い、Space で前文・読み・最大8件の候補を送ります。Zenz は無効です。候補に適切な表記がない場合はモデルが新しい表記を生成できます。エンジンは最大2秒待ち、応答が間に合わない場合や出力の検査に失敗した場合は通常の候補を使います。
 
 `model_results` は単一文節で AI 候補が先頭になった件数、`model_exact` はそのうち正答と一致した件数です。全200問の正答数は `counts.c3_jactx` の `space_exact` で確認します。辞書のみの比較には既定の実行結果の同じ行を使います。
+
+`--context-config` または `--context-model` に `--live-replay` を追加すると、90ms間隔で打鍵し、入力中の先読みも有効にします。最終打鍵の約90ms後に Space を押します。前文は Space でモデルに渡し、入力開始時の文脈は端末内で使います。
+
+`multi_clause` は Space 後に複数文節になった件数、`unchanged_at_space` は入力直後と Space 直後の表示が同じ件数です。モデルの呼び出し回数はこれらの値からは分かりません。各試行は一時プロファイルで行い、Space 直後の候補を採点します。

@@ -48,6 +48,27 @@ impl Lexicon {
                 }
             }
         }
+        // A short dictionary word can carry a grammatical ending in the input.
+        // Match the stem in the local snapshot and preserve the typed ending.
+        if best.is_none() {
+            for suffix in ["でした", "です", "ます", "する", "した", "だ"] {
+                let Some(stem) = reading.strip_suffix(suffix) else { continue };
+                if stem.chars().count() < 2 || self.short_preview(stem).is_none() {
+                    continue;
+                }
+                let forms = self.lookup(stem, "word");
+                if forms.len() < 2 {
+                    continue;
+                }
+                if let Some(form) = forms.into_iter()
+                    .filter(|form| form.chars().count() >= 2 && form.chars().any(kanji))
+                    .filter_map(|form| left.rfind(form).map(|pos| (pos + form.len(), form)))
+                    .max_by_key(|(end, form)| (*end, form.len()))
+                {
+                    return Some(format!("{}{suffix}", form.1));
+                }
+            }
+        }
         best.map(|(_, form)| form)
     }
 
@@ -179,20 +200,21 @@ fn kanji(c: char) -> bool {
 }
 
 impl Lexicon {
-    /// Space only: suggest repairs around a stranded consonant. Never edit raw input.
+    /// Space only: suggest dictionary-backed single edits without changing the raw input.
     pub fn spelling_repairs(&self, raw: &str, kana: &str) -> Vec<String> {
         use crate::romaji::romaji_to_hiragana;
         let mut result = Vec::new();
         if !(4..=20).contains(&raw.len())
             || !raw.bytes().all(|b| b.is_ascii_lowercase())
             || kana.is_ascii()
-            || kana.bytes().filter(u8::is_ascii_alphabetic).count() != 1
+            || kana.bytes().filter(u8::is_ascii_alphabetic).count() > 1
         {
             return result;
         }
-        let Some(orphan) = kana.bytes().find(u8::is_ascii_alphabetic) else {
+        let orphan = kana.bytes().find(u8::is_ascii_alphabetic);
+        if orphan.is_none() && (self.short_preview(kana).is_some() || !self.lookup(kana, "word").is_empty()) {
             return result;
-        };
+        }
         let mut check = |bytes: &[u8]| {
             let reading = romaji_to_hiragana(std::str::from_utf8(bytes).unwrap());
             if reading.len() >= 9 && !reading.is_ascii() {
@@ -203,18 +225,25 @@ impl Lexicon {
                 }
             }
         };
-        for (i, _) in raw
-            .bytes()
-            .enumerate()
-            .filter(|(_, b)| *b == orphan)
-            .take(3)
-        {
+        for (i, key) in raw.bytes().enumerate().filter(|(_, b)| orphan.is_none_or(|o| *b == o)) {
             let mut bytes = raw.as_bytes().to_vec();
             for j in [i.saturating_sub(1), i + 1] {
                 if j < bytes.len() && i != j {
                     bytes.swap(i, j);
                     check(&bytes);
                     bytes.swap(i, j);
+                }
+            }
+            // Try an adjacent key on the same row before dropping the consonant.
+            for row in [b"qwertyuiop".as_slice(), b"asdfghjkl", b"zxcvbnm"] {
+                if let Some(pos) = row.iter().position(|&candidate| candidate == key) {
+                    for neighbor in [pos.wrapping_sub(1), pos + 1] {
+                        if let Some(&key) = row.get(neighbor) {
+                            bytes[i] = key;
+                            check(&bytes);
+                        }
+                    }
+                    break;
                 }
             }
             bytes.remove(i);
@@ -286,6 +315,7 @@ mod tests {
         );
         assert_eq!(lex.phrase_preview("かいぎでけいかくをせつ"), None);
         assert!(lex.spelling_repairs("kaigi", "かいぎ").is_empty());
+        assert!(lex.spelling_repairs("kaihi", "かいひ").contains(&"会議".to_owned()));
         assert!(lex
             .spelling_repairs("kaig", "かいg")
             .contains(&"会議".to_owned()));

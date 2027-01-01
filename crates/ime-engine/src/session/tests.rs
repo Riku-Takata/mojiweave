@@ -2333,3 +2333,73 @@ fn contextual_conversion_scores_the_zenz_proposal_with_dictionary_candidates() {
         1
     );
 }
+
+#[test]
+fn space_rechecks_a_punctuated_preview_with_context() {
+    let (_dir, mut core, server) = offline_core();
+    core.live_convert_enabled = true;
+    let mut lex = Lexicon::from_data("しこう\tword\t思考\t試行\n".into());
+    lex.load_preview("しこう\t思考\n");
+    core.lexicon = Arc::new(lex);
+    send_str(&core, 1, "shikou.");
+    assert_eq!(core.sessions.lock().unwrap()[&1].last_displayed, "思考。");
+    let reply = reply_once(server, "試行");
+    let response = core.handle(EngineRequest::KeyDown {
+        session_id: 1,
+        vkey: VK_SPACE,
+        ch: None,
+        shift: false,
+        ctrl: false,
+        alt: false,
+        context: ContextSnapshot {
+            left_context: "実験を繰り返した。".into(),
+            ..Default::default()
+        },
+    });
+    assert_eq!(display(response), "試行。");
+    assert!(reply.join().unwrap().contains("実験を繰り返した。"));
+    assert_eq!(core.sessions.lock().unwrap()[&1].clauses.len(), 1);
+
+    // With all inference slots occupied the visible spelling remains first.
+    core.interactive_count.store(8, Ordering::Relaxed);
+    send_str(&core, 2, "shikou.");
+    let fallback = core.handle(EngineRequest::KeyDown {
+        session_id: 2,
+        vkey: VK_SPACE,
+        ch: None,
+        shift: false,
+        ctrl: false,
+        alt: false,
+        context: ContextSnapshot {
+            left_context: "実験を繰り返した。".into(),
+            ..Default::default()
+        },
+    });
+    assert_eq!(display(fallback), "思考。");
+    assert_eq!(core.sessions.lock().unwrap()[&2].clauses[0].selected_index, 0);
+}
+
+#[test]
+fn live_preview_uses_local_spelling_before_a_verb_ending() {
+    let (_dir, mut core, server) = offline_core();
+    core.live_convert_enabled = true;
+    let mut lex = Lexicon::from_data("かいとう\tword\t回答\t解凍\n".into());
+    lex.load_preview("かいとう\t回答\n");
+    core.lexicon = Arc::new(lex);
+    for ch in "kaitousuru".chars() {
+        core.handle(EngineRequest::KeyDown {
+            session_id: 1,
+            vkey: ch.to_ascii_uppercase() as u16,
+            ch: Some(ch),
+            shift: false,
+            ctrl: false,
+            alt: false,
+            context: ContextSnapshot {
+                local_context: "解凍が必要です。".into(),
+                ..Default::default()
+            },
+        });
+    }
+    assert_eq!(core.sessions.lock().unwrap()[&1].last_displayed, "解凍する");
+    assert!(server.try_recv().unwrap().is_none());
+}
