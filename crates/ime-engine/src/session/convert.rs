@@ -647,6 +647,7 @@ impl EngineCore {
             fetched_alts: true,
             pending_alts: None,
         };
+        let has_learned_spelling = !exact_learned.is_empty() || learned.is_some();
         for text in exact_learned {
             let text = self.restore_names(raw, &text);
             let text = if literal != hira {
@@ -705,6 +706,26 @@ impl EngineCore {
                 }
             }
         }
+        let mut sentence_words = Vec::new();
+        if self.live_convert_enabled
+            && body.bytes().all(|b| b.is_ascii_lowercase())
+            && literal == hira
+            && !has_learned_spelling
+        {
+            sentence_words = self.lexicon.sentence_candidates(reading);
+            // Reserve the usual quick keys for kana and names when no other
+            // conversion has evidence. Keep the rest available on later pages.
+            let count = if !clause.candidates.is_empty() {
+                sentence_words.len()
+            } else if split.is_some() || !self.lexicon.lookup(&hira, "surname").is_empty() {
+                0
+            } else {
+                sentence_words.len().min(2)
+            };
+            for word in sentence_words.drain(..count) {
+                clause.push_unique(restore_punctuation(&word, suffix), CandidateKind::Kanji);
+            }
+        }
         let preview_is_ascii = preview.is_ascii();
         let exact_input_unmodified = literal == hira;
         let preserve_preview = hira.chars().any(|c| c.is_ascii_alphabetic());
@@ -754,6 +775,9 @@ impl EngineCore {
                     clause.push_unique(format!("{surname}{name}"), CandidateKind::Kanji);
                 }
             }
+        }
+        for word in sentence_words {
+            clause.push_unique(restore_punctuation(&word, suffix), CandidateKind::Kanji);
         }
         vec![clause]
     }

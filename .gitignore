@@ -13,3 +13,4 @@ data/ai_ime.db-wal
 
 /data/lexicon.tsv
 /data/preview.tsv
+/data/sentence.tsv

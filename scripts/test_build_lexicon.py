@@ -1,5 +1,6 @@
 """Offline fixtures for the optional dictionary installer."""
 import io
+from collections import defaultdict
 import unittest
 
 from build_lexicon import build
@@ -17,6 +18,15 @@ class LexiconTest(unittest.TestCase):
             ("はし", 3010, "端"), ("はし", 3000, "橋"), ("です", 1000, "出州")]]
         self.assertEqual(build_preview(lexicon, costs, ["検索候補、検索候補。候補検索"]),
                          {"けんさく": "検索", "こうほ": "公報", "けんさくこうほ": "検索候補"})
+
+    def test_sentence_costs_keep_attested_stems_and_best_duplicate(self):
+        words = io.StringIO("ふえる\tword\t増える\nきかい\tword\t機会\t機械\n")
+        costs = ["ふえ\t0\t0\t1000\t増え\n", "ふえ\t0\t0\t20\t笛田\n",
+                 "きかい\t0\t0\t500\t機会\n", "きかい\t0\t0\t300\t機会\n",
+                 "きかい\t0\t0\t700\t機械\n"]
+        index = defaultdict(dict)
+        build_preview(words, costs, [], index)
+        self.assertEqual(index, {"ふえ": {"増え": 1000}, "きかい": {"機会": 300, "機械": 700}})
 
     def test_grammar_index_from_parts_of_speech(self):
         words = io.StringIO("""<JMdict>

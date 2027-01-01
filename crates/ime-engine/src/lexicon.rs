@@ -5,12 +5,14 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 type Preview = HashMap<String, String>;
+type SentenceIndex = HashMap<String, Vec<(u16, String)>>;
 
 #[derive(Default)]
 pub struct Lexicon {
     data: String,
     offsets: Vec<usize>,
     preview: Arc<OnceLock<Preview>>,
+    sentence_index: Arc<OnceLock<SentenceIndex>>,
 }
 
 impl Lexicon {
@@ -24,15 +26,21 @@ impl Lexicon {
             Ok(data) => {
                 let mut result = Self::from_data(data);
                 let index = path.with_file_name("preview.tsv");
+                result.load_sentence_index(&path.with_file_name("sentence.tsv"));
                 match std::fs::read_to_string(&index) {
                     Ok(text) => result.load_preview(&text),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         let preview = Arc::clone(&result.preview);
+                        let sentence_index = Arc::clone(&result.sentence_index);
                         let root = root.to_owned();
                         // Keep IPC available while the generator downloads its source dictionaries.
                         let worker = std::thread::Builder::new().spawn(move || {
                             if generate(&root) {
                                 Self::publish_preview(&preview, &index);
+                                Self::publish_sentence_index(
+                                    &sentence_index,
+                                    &index.with_file_name("sentence.tsv"),
+                                );
                             } else {
                                 eprintln!("Optional preview dictionary generation failed");
                             }
@@ -86,6 +94,102 @@ impl Lexicon {
         if let Ok(text) = std::fs::read_to_string(index) {
             let _ = preview.set(Self::parse_preview(&text));
         }
+    }
+
+    pub fn load_sentence_index(&self, path: &Path) {
+        Self::publish_sentence_index(&self.sentence_index, path);
+    }
+
+    fn publish_sentence_index(index: &OnceLock<SentenceIndex>, path: &Path) {
+        if let Ok(data) = std::fs::read_to_string(path) {
+            let _ = index.set(Self::parse_sentence_index(&data));
+        }
+    }
+
+    fn parse_sentence_index(data: &str) -> SentenceIndex {
+        let mut index = SentenceIndex::new();
+        for line in data.lines() {
+            let Some((reading, rest)) = line.split_once('\t') else {
+                continue;
+            };
+            let Some((cost, form)) = rest.split_once('\t') else {
+                continue;
+            };
+            let Ok(cost) = cost.parse::<u16>() else {
+                continue;
+            };
+            if !(2..=16).contains(&reading.chars().count())
+                || form.is_empty()
+                || form.contains('\t')
+                || (form != reading && !form.chars().any(|c| ('一'..='龯').contains(&c)))
+            {
+                continue;
+            }
+            let words = index.entry(reading.to_owned()).or_default();
+            if words.len() < 8 {
+                words.push((cost, form.to_owned()));
+            }
+        }
+        index
+    }
+
+    /// Keep the cheapest eight distinct spellings at each kana boundary.
+    /// Literal kana edges preserve particles and unknown fragments.
+    pub(crate) fn sentence_candidates(&self, reading: &str) -> Vec<String> {
+        let Some(index) = self.sentence_index.get() else {
+            return vec![];
+        };
+        if !(4..=40).contains(&reading.chars().count())
+            || !reading.chars().all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー'))
+        {
+            return vec![];
+        }
+        let bounds: Vec<_> = reading
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(reading.len()))
+            .collect();
+        let mut paths = vec![Vec::<(u32, String)>::new(); bounds.len()];
+        paths[0].push((0, String::new()));
+        for end in 1..bounds.len() {
+            let mut next = Vec::new();
+            let kana = &reading[bounds[end - 1]..bounds[end]];
+            let literal_cost = if "はがをにでとのもへ".contains(kana) {
+                0
+            } else {
+                2400
+            };
+            for (cost, prefix) in &paths[end - 1] {
+                next.push((cost + literal_cost, format!("{prefix}{kana}")));
+            }
+            for start in end.saturating_sub(16)..end.saturating_sub(1) {
+                let Some(words) = index.get(&reading[bounds[start]..bounds[end]]) else {
+                    continue;
+                };
+                for (cost, prefix) in &paths[start] {
+                    for (weight, word) in words {
+                        // Penalize gratuitous splits of a compound into cheap short words.
+                        let split_cost = if start == 0 { 0 } else { 1800 };
+                        next.push((cost + u32::from(*weight) + split_cost, format!("{prefix}{word}")));
+                    }
+                }
+            }
+            next.sort_unstable();
+            for (cost, text) in next {
+                if !paths[end].iter().any(|(_, existing)| existing == &text) {
+                    paths[end].push((cost, text));
+                    if paths[end].len() == 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        paths
+            .pop()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect()
     }
 
     pub fn load_preview(&mut self, index: &str) {
@@ -381,6 +485,25 @@ impl Lexicon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sentence_search_ranks_full_readings_and_keeps_particles() {
+        let lex = Lexicon::default();
+        let index = Lexicon::parse_sentence_index(concat!(
+            "きかい\t100\t機械\n",
+            "きかい\t200\t機会\n",
+            "ふえ\t300\t増え\n",
+            "ふえ\t9000\t笛\n",
+            "ふえ\tbad\t不正\n",
+        ));
+        lex.sentence_index.set(index).unwrap();
+        let words = lex.sentence_candidates("きかいがふえた");
+        assert_eq!(&words[..2], ["機械が増えた", "機会が増えた"]);
+        assert!(words.len() <= 8);
+        assert!(lex.sentence_candidates("きかいAPI").is_empty());
+        assert!(lex.sentence_candidates(&"きかい".repeat(14)).is_empty());
+        assert!(Lexicon::default().sentence_candidates("きかいがふえた").is_empty());
+    }
 
     #[test]
     fn missing_preview_can_be_loaded_without_restarting() {
