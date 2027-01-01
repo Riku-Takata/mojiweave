@@ -2431,3 +2431,53 @@ fn contextual_prompt_includes_short_word_alternatives_and_prefetch() {
     assert!(request.contains("解答する"));
     assert_eq!(clauses[0].current_text(), "解凍する。");
 }
+
+#[test]
+fn live_phrase_ranks_both_words_from_local_context() {
+    let (_dir, mut core, server) = offline_core();
+    core.live_convert_enabled = true;
+    let mut lex = Lexicon::from_data(
+        "かいとう\tword\t回答\t解凍\nせんたく\tword\t選択\t洗濯\n".into(),
+    );
+    lex.load_preview("かいとう\t回答\nせんたく\t選択\n");
+    core.lexicon = Arc::new(lex);
+    let context = ContextSnapshot {
+        local_context: "先に洗濯を済ませて解凍した。".into(),
+        ..Default::default()
+    };
+    let raw = "kaitoutosentakuwosuru";
+    assert_eq!(
+        core.render_live_display(1, "kaitoutosentakusuru", 0, &context),
+        "解凍と洗濯する"
+    );
+    assert_eq!(
+        core.render_live_display(1, raw, 0, &context),
+        "解凍と洗濯をする"
+    );
+    assert!(server.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn live_preview_reuses_only_the_matching_contextual_result() {
+    let (_dir, mut core, server) = offline_core();
+    core.live_convert_enabled = true;
+    let mut lex = Lexicon::from_data("かいとう\tword\t回答\t解凍\n".into());
+    lex.load_preview("かいとう\t回答\n");
+    core.lexicon = Arc::new(lex);
+    let left = "冷凍食品を買った。";
+    let reply = reply_once(server, "解凍");
+    let context = ContextSnapshot {
+        left_context: left.into(),
+        ..Default::default()
+    };
+    core.build_initial_clauses(&context, "kaitou", false, None);
+    reply.join().unwrap();
+    for (previous, expected) in [(left, "解凍"), ("質問を受け取った。", "回答")] {
+        let local = ContextSnapshot {
+            local_context: previous.into(),
+            ..Default::default()
+        };
+        assert_eq!(core.render_live_display(1, "kaitou", 0, &local), expected);
+    }
+    assert_eq!(core.contextual_cache.lock().unwrap().len(), 1);
+}

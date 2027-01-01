@@ -48,28 +48,55 @@ impl Lexicon {
                 }
             }
         }
-        // A short dictionary word can carry a grammatical ending in the input.
-        // Match the stem in the local snapshot and preserve the typed ending.
-        if best.is_none() {
-            for suffix in ["でした", "です", "ます", "する", "した", "だ"] {
-                let Some(stem) = reading.strip_suffix(suffix) else { continue };
-                if stem.chars().count() < 2 || self.short_preview(stem).is_none() {
+        if let Some((_, word)) = best {
+            return Some(word);
+        }
+
+        // A spelling in the preceding text can disambiguate either side of a
+        // particle. Require dictionary coverage of both sides and preserve the ending.
+        let recent = |stem: &str| {
+            self.lookup(stem, "word").into_iter()
+                .filter(|form| form.chars().count() >= 2 && form.chars().any(kanji))
+                .filter_map(|form| left.rfind(form).map(|pos| (pos + form.len(), form)))
+                .max_by_key(|(end, form)| (*end, form.len()))
+                .map(|(_, form)| form)
+        };
+        for suffix in ["でした", "です", "ます", "する", "した", "だ", ""] {
+            let Some(body) = reading.strip_suffix(suffix) else { continue };
+            let (body, suffix) = if let Some(stem) = body.strip_suffix('を') {
+                (stem, &reading[stem.len()..])
+            } else {
+                (body, suffix)
+            };
+            if body.chars().count() < 2 || self.short_preview(body).is_none() {
+                continue;
+            }
+            if !suffix.is_empty() && self.lookup(body, "word").len() >= 2 {
+                if let Some(word) = recent(body) {
+                    return Some(format!("{word}{suffix}"));
+                }
+            }
+            if !self.lookup(body, "word").is_empty() {
+                continue;
+            }
+            for (i, particle) in body.char_indices().skip(2) {
+                if !"はがをにでとのもへ".contains(particle) {
                     continue;
                 }
-                let forms = self.lookup(stem, "word");
-                if forms.len() < 2 {
+                let first = &body[..i];
+                let second = &body[i + particle.len_utf8()..];
+                let (Some(a), Some(b)) = (self.short_preview(first), self.short_preview(second)) else {
                     continue;
-                }
-                if let Some(form) = forms.into_iter()
-                    .filter(|form| form.chars().count() >= 2 && form.chars().any(kanji))
-                    .filter_map(|form| left.rfind(form).map(|pos| (pos + form.len(), form)))
-                    .max_by_key(|(end, form)| (*end, form.len()))
-                {
-                    return Some(format!("{}{suffix}", form.1));
+                };
+                let first_match = recent(first);
+                let second_match = recent(second);
+                if first_match.is_some() || second_match.is_some() {
+                    return Some(format!("{}{particle}{}{suffix}",
+                        first_match.unwrap_or(&a), second_match.unwrap_or(&b)));
                 }
             }
         }
-        best.map(|(_, form)| form)
+        None
     }
 
     /// Substitute one unambiguous span at a time, keeping the model's surrounding spelling.

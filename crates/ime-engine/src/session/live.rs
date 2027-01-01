@@ -56,6 +56,23 @@ impl EngineCore {
             }
         }
         if self.live_convert_enabled {
+            // Only read an existing Space result. The local snapshot is never
+            // inserted into a cache or sent to the model during typing.
+            if !context.local_context.is_empty() {
+                let key = (
+                    context.app_name.clone().unwrap_or_default(),
+                    context.local_context.clone(),
+                    raw.to_owned(),
+                );
+                if let Ok(cache) = self.contextual_cache.try_lock() {
+                    if let Some((segments, _)) = cache.peek(&key) {
+                        let text = segments.concat();
+                        if !private.contains_in(&text) && Self::is_complete_live_result(reading, &text) {
+                            return Some(text);
+                        }
+                    }
+                }
+            }
             if let Some(word) = self.lexicon.recent_spelling(reading, context) {
                 return Some(word);
             }
