@@ -218,6 +218,43 @@ impl EngineCore {
         vec![clause]
     }
 
+    fn context_candidates(&self, reading: &str, proposal: Option<&str>) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut add = |word: String| {
+            if words.len() < 8 && !words.contains(&word) {
+                words.push(word);
+            }
+        };
+        let preview = self
+            .lexicon
+            .short_preview(reading)
+            .or_else(|| self.lexicon.phrase_preview(reading));
+        if let Some(text) = proposal {
+            add(text.to_owned());
+        }
+        if let Some(text) = &preview {
+            add(text.clone());
+        }
+        for word in self.lexicon.lookup(reading, "word") {
+            add(word.to_owned());
+        }
+        // Expand homophones before a particle, preserving the rest of the reading.
+        for (i, particle) in reading.char_indices().skip(1) {
+            if !"はがをにでとのもへ".contains(particle) {
+                continue;
+            }
+            let tail = &reading[i + particle.len_utf8()..];
+            let converted = self.lexicon.short_preview(tail);
+            for word in self.lexicon.lookup(&reading[..i], "word") {
+                add(format!(
+                    "{word}{particle}{}",
+                    converted.as_deref().unwrap_or(tail)
+                ));
+            }
+        }
+        words
+    }
+
     pub(super) fn build_initial_clauses(
         &self,
         context: &ContextSnapshot,
@@ -317,11 +354,20 @@ impl EngineCore {
             }
             true
         };
+        let contextual = self.live_convert_enabled && !context.left_context.is_empty()
+            && exact_learned.is_empty() && learned.is_none()
+            && canonical_acronym(body).is_none()
+            && body.bytes().all(|b| b.is_ascii_lowercase())
+            && reading.chars().all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー'))
+            && reading.chars().count() <= 40;
         let profile_snippet = self.profiler.format_for_prompt(&private, raw);
         let cache_key = Self::cache_key(context, raw);
 
         // 1. Check local LRU / Speculative Prefetch cache first (0ms hit!)
         let cached = self.conversion_cache.lock().ok().and_then(|mut cache| {
+            if contextual {
+                return None;
+            }
             cache
                 .get(&cache_key)
                 .filter(|(segs, _)| preserves_learned(segs))
@@ -354,26 +400,6 @@ impl EngineCore {
             let reading = reading.to_owned();
             let model_suffix = suffix.to_owned();
             let key = cache_key.clone();
-            let model = self.start_interactive(move || {
-                if let Ok((mut res, _)) = llm.convert_segmented(
-                    "segmented",
-                    &ctx,
-                    &model_body,
-                    &reading,
-                    &profile_snippet,
-                ) {
-                    if !res.clauses.is_empty() {
-                        Self::normalize_model_result(&lexicon, &reading, &model_suffix, &mut res);
-                        if let Ok(mut cache) = cache.lock() {
-                            cache.insert(key, (res.clauses, res.extra_candidates));
-                        }
-                    }
-                }
-            });
-            if let Some(preview) = &learned {
-                learned_fallback =
-                    Some(self.learned_clauses(context, raw, preview.clone(), live_session));
-            }
             let zenz = if learned.is_none() && !kata.chars().any(|c| c.is_ascii_alphabetic()) {
                 let llm = self.llm.clone();
                 let ctx = context.clone();
@@ -382,12 +408,59 @@ impl EngineCore {
             } else {
                 None
             };
-            let mut zenz_res = zenz.as_ref().and_then(|rx| {
-                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .ok()
-                    .flatten()
+            let mut zenz_res = None;
+            let candidates = contextual.then(|| {
+
+                // Give the sentence model a short head start without extending the Space deadline.
+                let wait = deadline.saturating_duration_since(Instant::now())
+                    .min(std::time::Duration::from_millis(120));
+                zenz_res = zenz.as_ref().and_then(|rx| rx.recv_timeout(wait).ok().flatten());
+                let proposal = zenz_res.as_ref()
+                    .map(|(text, _)| split_punctuation(text).0)
+                    .filter(|text| !text.is_empty() && !private.contains_in(text));
+                self.context_candidates(&reading, proposal)
             });
-            let deadline = if learned.is_some() || (zenz_res.is_some() && long_reading) {
+            let model = self.start_interactive(move || {
+                let result = if let Some(words) = candidates {
+                    llm.convert_in_context(&ctx.left_context, &reading, &words)
+                } else {
+                    llm.convert_segmented(
+                        "segmented",
+                        &ctx,
+                        &model_body,
+                        &reading,
+                        &profile_snippet,
+                    ).ok().map(|(result, _)| result)
+                };
+                if let Some(mut res) = result {
+                    if !res.clauses.is_empty() {
+                        Self::normalize_model_result(&lexicon, &reading, &model_suffix, &mut res);
+                        let result = (res.clauses, res.extra_candidates);
+                        if contextual {
+                            // The contextual answer belongs to this request, not the short-tail cache.
+                            return Some(result);
+                        }
+                        if let Ok(mut cache) = cache.lock() {
+                            cache.insert(key, result);
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(preview) = &learned {
+                learned_fallback =
+                    Some(self.learned_clauses(context, raw, preview.clone(), live_session));
+            }
+            if !contextual {
+                zenz_res = zenz.as_ref().and_then(|rx| {
+                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .ok()
+                        .flatten()
+                });
+            }
+            let deadline = if contextual {
+                started + FALLBACK_WAIT
+            } else if learned.is_some() || (zenz_res.is_some() && long_reading) {
                 started + SEGMENTED_WAIT
             } else if zenz_res.is_none()
                 && exact_learned.is_empty()
@@ -401,16 +474,23 @@ impl EngineCore {
                 deadline
             };
             let deadline = deadline.min(limit.unwrap_or(deadline));
-            if let Some(rx) = model {
-                let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-            }
-            let (segments, extra_candidates) = self
-                .conversion_cache
-                .lock()
-                .ok()
-                .and_then(|mut cache| cache.get(&cache_key).cloned())
-                .unwrap_or_default();
+            let ranked = model.and_then(|rx| {
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .ok()
+                    .flatten()
+            });
+            let (segments, extra_candidates) = if contextual {
+                ranked.unwrap_or_default()
+            } else {
+                self.conversion_cache.lock().ok()
+                    .and_then(|mut cache| cache.get(&cache_key).cloned())
+                    .unwrap_or_default()
+            };
 
+            if contextual && zenz_res.is_none() {
+                // Keep a proposal that arrived while the LLM was running, without waiting again.
+                zenz_res = zenz.as_ref().and_then(|rx| rx.try_recv().ok().flatten());
+            }
             if segments.is_empty() && zenz_res.is_none() {
                 zenz_res = zenz.and_then(|rx| {
                     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -512,7 +592,7 @@ impl EngineCore {
             };
             clause.push_unique_learned(text, CandidateKind::AiBest);
         }
-        if body.bytes().all(|b| b.is_ascii_lowercase()) {
+        if (!contextual || segments.is_empty()) && body.bytes().all(|b| b.is_ascii_lowercase()) {
             if let Some(word) = self.lexicon.recent_spelling(reading, context) {
                 clause.push_unique(restore_punctuation(&word, suffix), CandidateKind::Kanji);
             }
@@ -531,6 +611,15 @@ impl EngineCore {
                 text
             };
             clause.push_unique(self.restore_names(raw, &text), CandidateKind::Kanji);
+        }
+        if contextual {
+            if let Some(best) = clause.candidates.first() {
+                let base = split_punctuation(&best.text).0;
+                let variants = self.lexicon.sentence_variants(reading, base);
+                for variant in variants {
+                    clause.push_unique(restore_punctuation(&variant, suffix), CandidateKind::Kanji);
+                }
+            }
         }
         if self.live_convert_enabled && body.bytes().all(|b| b.is_ascii_lowercase()) {
             if let Some(word) = self.lexicon.short_preview(reading).or_else(|| self.lexicon.phrase_preview(reading)) {

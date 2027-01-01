@@ -51,6 +51,71 @@ impl Lexicon {
         best.map(|(_, form)| form)
     }
 
+    /// Substitute one unambiguous span at a time, keeping the model's surrounding spelling.
+    pub(crate) fn sentence_variants(&self, reading: &str, base: &str) -> Vec<String> {
+        let mut variants = Vec::new();
+        let bounds: Vec<_> = reading
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(reading.len()))
+            .collect();
+        for start in 0..bounds.len() - 1 {
+            if start > 0
+                && !reading[..bounds[start]]
+                    .ends_with(['は', 'が', 'を', 'に', 'で', 'と', 'の', 'も', 'へ'])
+            {
+                continue;
+            }
+            for end in (start + 2..bounds.len().min(start + 9)).rev() {
+                let span = &reading[bounds[start]..bounds[end]];
+                let mut forms = self.lookup(span, "word");
+                let mut ending = "";
+                let inflected;
+                if forms.is_empty() {
+                    // Dictionary entries for verbs normally use the plain form.
+                    if let Some(stem) = span
+                        .strip_suffix("った")
+                        .or_else(|| span.strip_suffix("って"))
+                    {
+                        inflected = format!("{stem}る");
+                        forms = self.lookup(&inflected, "word");
+                        ending = &span[stem.len()..];
+                    }
+                }
+                if forms.len() < 2 {
+                    continue;
+                }
+                let spellings: Vec<_> = forms
+                    .iter()
+                    .take(8)
+                    .filter_map(|form| {
+                        if ending.is_empty() {
+                            Some((*form).to_owned())
+                        } else {
+                            form.strip_suffix('る')
+                                .map(|stem| format!("{stem}{ending}"))
+                        }
+                    })
+                    .collect();
+                let source = std::iter::once(span)
+                    .chain(spellings.iter().map(String::as_str))
+                    .find(|part| base.match_indices(part).count() == 1);
+                let Some(source) = source else { continue };
+                for spelling in &spellings {
+                    let variant = base.replacen(source, spelling, 1);
+                    if variant != base && !variants.contains(&variant) {
+                        variants.push(variant);
+                    }
+                    if variants.len() == 7 {
+                        return variants;
+                    }
+                }
+                break;
+            }
+        }
+        variants
+    }
+
     // Extend the short dictionary grammar only across explicit particle boundaries.
     // Memoize failed suffixes and limit work even for adversarial repeated particles.
     pub fn phrase_preview(&self, reading: &str) -> Option<String> {
@@ -196,6 +261,18 @@ mod tests {
         );
         ctx.local_context.push_str(&"。".repeat(60));
         assert_eq!(lex.recent_spelling("かいとう", &ctx), None);
+    }
+
+    #[test]
+    fn sentence_variants_keep_surrounding_text_and_verb_endings() {
+        let lex = Lexicon::from_data(
+            "はかる\tword\t測る\t計る\nはやい\tword\t早い\t速い\n".into(),
+        );
+        let variants = lex.sentence_variants("ほんとうにはやいね", "本当にはやいね");
+        assert!(variants.contains(&"本当に速いね".into()));
+        let variants = lex.sentence_variants("じっさいにはかってみた", "実際に測ってみた");
+        assert!(variants.contains(&"実際に計ってみた".into()));
+        assert!(lex.sentence_variants("はやいはやい", "はやいはやい").is_empty());
     }
 
     #[test]

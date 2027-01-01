@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 JA = ("c3_jaA", "c3_jaB", "c3_jaC", "c3_postsja", "c3_jactx",
@@ -56,23 +57,46 @@ def main():
     parser.add_argument("repository", type=Path)
     parser.add_argument("--data", type=Path, default=ROOT / "data")
     parser.add_argument("--models", action="store_true", help="send public input to local Ollama and Zenz")
+    parser.add_argument("--context-model", help="Ollama model for the 200 context cases, Space only")
+    parser.add_argument("--context-config", type=Path,
+                        help="use configured Tailscale LLM and Zenz for the 200 public context cases")
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    inputs = list(cases(args.repository / "sets", MIX if args.mixed else JA))
-    if not args.mixed and len(inputs) != 2298:
+    if args.context_config and args.context_model:
+        parser.error("select one context inference source")
+    contextual = args.context_model or args.context_config
+    if contextual and (args.models or args.mixed):
+        parser.error("context inference requires the Japanese context set alone")
+    groups = MIX if args.mixed else JA
+    if contextual:
+        groups = ("c3_jactx",)
+    inputs = list(cases(args.repository / "sets", groups))
+    if contextual and len(inputs) != 200:
+        parser.error("expected 200 context cases; check the corpus revision")
+    if not contextual and not args.mixed and len(inputs) != 2298:
         parser.error("expected 2298 Japanese cases; check the corpus revision")
     if args.mixed and len(inputs) != 1137:
         parser.error("expected 1137 unspaced mixed cases; check the corpus revision")
-    mode = "loopback" if args.models else "offline"
+    mode = "context" if contextual else "loopback" if args.models else "offline"
     hashes = {name: hashlib.sha256((args.data / name).read_bytes()).hexdigest()
               for name in ("preview.tsv", "lexicon.tsv")}
     with tempfile.TemporaryDirectory() as tmp:
         keys, output = Path(tmp) / "keys", Path(tmp) / "output"
         keys.write_text("".join(f"{raw}\t{left}\n" for _, _, raw, left, _ in inputs), encoding="utf8")
+        model = args.context_model or ""
+        if args.context_config:
+            config = json.loads(args.context_config.read_text(encoding="utf8"))
+            model = config["llm_model"]
+            for name in ("llm_url", "zenz_url"):
+                url = urlsplit(config[name])
+                if url.scheme != "https" or not url.hostname or not url.hostname.endswith(".ts.net"):
+                    parser.error("expected HTTPS Tailscale endpoints")
         subprocess.run(["cargo", "test", "--locked", "--release", "-p", "ime-engine",
                         "session::tests::quality::public_replay", "--", "--ignored", "--exact"],
-                       cwd=ROOT, check=True, env=dict(os.environ, MW_BENCH_MODE=mode, MW_BENCH_KEYS=str(keys),
+                       cwd=ROOT, check=True, env=dict(os.environ, MW_BENCH_MODE=mode, MW_BENCH_MODEL=model,
+                       MW_BENCH_CONFIG=str(args.context_config.resolve()) if args.context_config else "",
+                       MW_BENCH_KEYS=str(keys),
                        MW_BENCH_DATA=str(args.data.resolve()), MW_BENCH_RESULTS=str(output)))
         rows = json.loads(output.read_text(encoding="utf8"))
     report = {"mode": mode, "empty_updates": sum(row["empty"] for row in rows),
@@ -80,6 +104,13 @@ def main():
               "counts": summarize(inputs, rows), "sha256": hashes,
               "key_us_p50_p95_p99": percentiles(t for r in rows for t in r["key_us"]),
               "space_us_p50_p95_p99": percentiles(r["space_us"] for r in rows)}
+    if contextual:
+        report["model"] = model
+        report["zenz"] = bool(args.context_config)
+        report["transport"] = "tailscale" if args.context_config else "loopback"
+        report["model_results"] = sum(row["model_result"] for row in rows)
+        report["model_exact"] = sum(row["model_result"] and row["space"] in case[-1]
+                                    for case, row in zip(inputs, rows))
     print(json.dumps(report, ensure_ascii=False))
     if args.output:
         args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")

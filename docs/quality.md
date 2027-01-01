@@ -74,3 +74,26 @@ python3 scripts/benchmark_ime.py ../ime-benchmark-system --mixed --output mixed.
 - empty_updates は入力の途中で表示が空だった打鍵数です。遅延は Rust エンジン内の処理時間で、UI と IPC は含みません。
 - 既定では推論を無効化します。--models は既存の評価と同じループバック上の Ollama と Zenz に公開問題を送信します。90ms 間隔で打鍵し、最終打鍵から約450ms後に Space を押します。モデル起動時の疎通失敗はエラーにします。
 - Windows の公式ランナーによる確定後の評価や、表記揺れの判定 A を含む公開スコアとは直接比較できません。公開問題は開発用の観測値として扱い、汎化性能の確認には未使用の問題を別に用意します。
+
+
+### 文脈問題の候補評価
+
+Tailscale のサブ機で推論する場合は、インストール済みの設定を明示して実行します。公開問題の読みと前文を設定先の LLM と Zenz に送ります。入力中は辞書を使い、Space で両モデルを呼び出します。結果にはモデル名と接続方式を記録します。
+
+文脈付きのかな変換では、Zenz の全文候補を最大120ms待って辞書候補と一緒に LLM に渡します。LLM の実行中に届いた Zenz 候補も、追加の待ち時間なしで候補に残します。第一候補を決めた後、文中の同音語から周囲の表記を保った別候補を作ります。
+
+```sh
+python3 scripts/benchmark_ime.py ../ime-benchmark-system \
+  --context-config "$HOME/Library/Application Support/MojiWeave/ai-ime.local.json" \
+  --output context-tailscale.json
+```
+
+Mac 上の Ollama だけで測る場合は以下を使います。
+
+```sh
+python3 scripts/benchmark_ime.py ../ime-benchmark-system --context-model gemma4:e2b --output context.json
+```
+
+ローカルの Ollama に指定したモデルを読み込んで、c3_jactx の200問を再生します。入力中は辞書のみを使い、Space で前文・読み・最大8件の候補を送ります。Zenz は無効です。候補に適切な表記がない場合はモデルが新しい表記を生成できます。エンジンは最大2秒待ち、応答が間に合わない場合や出力の検査に失敗した場合は通常の候補を使います。
+
+`model_results` は単一文節で AI 候補が先頭になった件数、`model_exact` はそのうち正答と一致した件数です。全200問の正答数は `counts.c3_jactx` の `space_exact` で確認します。辞書のみの比較には既定の実行結果の同じ行を使います。
