@@ -4,11 +4,8 @@ use protocol::ContextSnapshot;
 
 impl Lexicon {
     pub fn recent_spelling(&self, reading: &str, ctx: &ContextSnapshot) -> Option<String> {
-        let left = if ctx.local_context.is_empty() {
-            &ctx.left_context
-        } else {
-            &ctx.local_context
-        };
+        // Space context can include the current mark. Only rank from a pre-mark snapshot.
+        let left = &ctx.local_context;
         if left.is_empty()
             || !(6..=60).contains(&reading.len())
             || !reading
@@ -77,8 +74,7 @@ impl Lexicon {
             failed[text.len()] = true;
             let mut checked = false;
             for (i, c) in text.char_indices().rev() {
-                if i < 6
-                    || i > 60
+                if !(6..=60).contains(&i)
                     || !matches!(
                         c,
                         'が' | 'を' | 'で' | 'の' | 'に' | 'は' | 'も' | 'へ' | 'と'

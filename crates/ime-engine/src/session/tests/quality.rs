@@ -277,7 +277,12 @@ fn public_replay() {
                 ctrl: false,
                 alt: false,
                 context: ContextSnapshot {
-                    left_context: left.to_owned(),
+                    left_context: if vkey == VK_SPACE {
+                        left.to_owned()
+                    } else {
+                        String::new()
+                    },
+                    local_context: left.to_owned(),
                     ..Default::default()
                 },
             })

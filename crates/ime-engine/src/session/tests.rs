@@ -2212,3 +2212,19 @@ fn local_context_ranks_exact_homophones_for_live_and_space_without_learning() {
         assert_eq!(display(key(VK_SPACE, None)), expected);
     }
 }
+
+#[test]
+fn space_offers_a_repair_after_the_original_preview() {
+    let (_dir, mut core, _server) = offline_core();
+    let mut lex = Lexicon::default();
+    lex.load_preview("しんぶんしゃ\t新聞社\n");
+    core.lexicon = Arc::new(lex);
+    core.live_convert_enabled = true;
+    core.interactive_count.store(8, Ordering::Relaxed);
+    send_str(&core, 1, "shinnbunnxsha");
+    let original = core.sessions.lock().unwrap()[&1].last_displayed.clone();
+    assert_eq!(display(send_vk(&core, 1, VK_SPACE)), original);
+    let sessions = core.sessions.lock().unwrap();
+    let candidates = &sessions[&1].clauses[0].candidates;
+    assert!(candidates.iter().skip(1).any(|c| c.text == "新聞社"));
+}
