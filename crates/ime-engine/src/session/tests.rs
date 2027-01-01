@@ -2360,8 +2360,16 @@ fn space_rechecks_a_punctuated_preview_with_context() {
     assert!(reply.join().unwrap().contains("実験を繰り返した。"));
     assert_eq!(core.sessions.lock().unwrap()[&1].clauses.len(), 1);
 
-    // With all inference slots occupied the visible spelling remains first.
+    // A repeated conversion uses the full-context result, even when busy.
     core.interactive_count.store(8, Ordering::Relaxed);
+    let same = ContextSnapshot {
+        left_context: "実験を繰り返した。".into(),
+        ..Default::default()
+    };
+    let cached = core.build_initial_clauses(&same, "shikou.", false, None);
+    assert_eq!(cached[0].current_text(), "試行。");
+
+    // With all inference slots occupied the visible spelling remains first.
     send_str(&core, 2, "shikou.");
     let fallback = core.handle(EngineRequest::KeyDown {
         session_id: 2,
@@ -2371,7 +2379,7 @@ fn space_rechecks_a_punctuated_preview_with_context() {
         ctrl: false,
         alt: false,
         context: ContextSnapshot {
-            left_context: "実験を繰り返した。".into(),
+            left_context: "思索を繰り返した。".into(),
             ..Default::default()
         },
     });
@@ -2402,4 +2410,24 @@ fn live_preview_uses_local_spelling_before_a_verb_ending() {
     }
     assert_eq!(core.sessions.lock().unwrap()[&1].last_displayed, "解凍する");
     assert!(server.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn contextual_prompt_includes_short_word_alternatives_and_prefetch() {
+    let (_dir, mut core, server) = offline_core();
+    core.live_convert_enabled = true;
+    let mut lex = Lexicon::from_data("かいとう\tword\t回答\t解凍\n".into());
+    lex.load_preview("かいとう\t回答\n");
+    core.lexicon = Arc::new(lex);
+    cache_piece(&core, "kaitousuru", "解答する");
+    let reply = reply_once(server, "解凍する");
+    let context = ContextSnapshot {
+        left_context: "冷凍食品を買った。".into(),
+        ..Default::default()
+    };
+    let clauses = core.build_initial_clauses(&context, "kaitousuru.", false, None);
+    let request = reply.join().unwrap();
+    assert!(request.contains("回答する") && request.contains("解凍する"));
+    assert!(request.contains("解答する"));
+    assert_eq!(clauses[0].current_text(), "解凍する。");
 }

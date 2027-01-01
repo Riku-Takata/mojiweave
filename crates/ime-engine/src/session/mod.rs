@@ -47,6 +47,7 @@ pub struct EngineCore {
     sessions: Mutex<HashMap<u64, SessionState>>,
     live_cache: Arc<Mutex<HashMap<u64, LiveCacheEntry>>>,
     conversion_cache: Arc<Mutex<hashlink::LruCache<ConversionCacheKey, ConversionCacheVal>>>,
+    contextual_cache: Mutex<hashlink::LruCache<ConversionCacheKey, ConversionCacheVal>>,
     prefetch_gen: Arc<Mutex<HashMap<u64, u64>>>,
     live_convert_enabled: bool,
     llm: Arc<LlmClient>,
@@ -80,6 +81,7 @@ impl EngineCore {
             conversion_cache: Arc::new(Mutex::new(hashlink::LruCache::new(
                 CONVERSION_CACHE_CAPACITY,
             ))),
+            contextual_cache: Mutex::new(hashlink::LruCache::new(32)),
             prefetch_gen: Arc::new(Mutex::new(HashMap::new())),
             live_convert_enabled,
             llm,
@@ -317,6 +319,8 @@ impl EngineCore {
         if let Some((pending, token)) = request {
             match pending {
                 PendingNetwork::InitialConvert(raw_to_convert, names_only, generation, prefixes, displayed) => {
+                    // Cancel delayed speculative work before dispatching the explicit conversion.
+                    self.cancel_prefetch(session_id);
                     // Some clients include marked text (or just its trailing portion)
                     // in the context before the caret. Never prompt with later pieces.
                     if !displayed.is_empty() && context.left_context.ends_with(&displayed) {
@@ -745,6 +749,9 @@ impl EngineCore {
             let cache_key = Self::cache_key(&st.last_context, &st.raw_buffer);
             if let Ok(mut cache) = self.conversion_cache.lock() {
                 cache.remove(&cache_key);
+            }
+            if let Ok(mut cache) = self.contextual_cache.lock() {
+                cache.clear();
             }
             self.clear_live_cache(session_id);
             if let Some(sync) = &self.sync {
