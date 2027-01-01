@@ -240,8 +240,40 @@ fn public_replay() {
     let data = path("MW_BENCH_DATA");
     let mut lex = Lexicon::from_data(fs::read_to_string(data.join("lexicon.tsv")).unwrap());
     lex.load_preview(&fs::read_to_string(data.join("preview.tsv")).unwrap());
-    let models = std::env::var("MW_BENCH_MODE").as_deref() == Ok("loopback");
-    let (_dir, mut core, _server) = if models {
+    let mode = std::env::var("MW_BENCH_MODE").unwrap();
+    let models = mode == "loopback";
+    let contextual = mode == "context";
+    let (_dir, mut core, _server) = if contextual {
+        let config_path = std::env::var("MW_BENCH_CONFIG").unwrap_or_default();
+        let mut config = LlmConfig {
+            endpoint_url: "http://127.0.0.1:11434/api/chat".into(),
+            model: std::env::var("MW_BENCH_MODEL").unwrap(),
+            zenz_url: None,
+            api_key: None,
+            timeout_ms: 8000,
+        };
+        if !config_path.is_empty() {
+            let settings: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+            config.endpoint_url = settings["llm_url"].as_str().unwrap().to_owned();
+            config.zenz_url = Some(settings["zenz_url"].as_str().unwrap().to_owned());
+            config.api_key = settings["api_key"]
+                .as_str()
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned);
+            config.timeout_ms = settings["timeout_ms"].as_u64().unwrap_or(8000);
+        }
+        let (dir, core) = isolated_core(config, r#"{"snippets":{}}"#);
+        if !config_path.is_empty() {
+            core.llm
+                .convert_zenz("quality", &ContextSnapshot::default(), "カナ")
+                .expect("Zenz unavailable");
+        }
+        core.llm.preload_now();
+        core.llm
+            .convert_in_context("駅で待った。", "ともだちがきた", &["友達が来た".into()])
+            .expect("Ollama unavailable");
+        (dir, core, None)
+    } else if models {
         let (dir, core) = loopback_core();
         core.llm.preload_now();
         let ctx = ContextSnapshot::default();
@@ -268,6 +300,10 @@ fn public_replay() {
     {
         let (raw, left) = line.split_once('\t').unwrap();
         let id = i as u64 + 1;
+        if contextual {
+            // Isolate Space inference from speculative requests during typing.
+            core.interactive_count.store(8, Ordering::Relaxed);
+        }
         let key = |vkey, ch| {
             core.handle(EngineRequest::KeyDown {
                 session_id: id,
@@ -305,16 +341,22 @@ fn public_replay() {
             std::thread::sleep(Duration::from_millis(360));
         }
         let now = Instant::now();
+        if contextual {
+            core.interactive_count.store(0, Ordering::Relaxed);
+        }
         let space = match key(VK_SPACE, None) {
             EngineResponse::UpdateComposition { display_text, .. } => display_text,
             _ => String::new(),
         };
         let elapsed = now.elapsed().as_micros();
         let mut choices = vec![space.clone()];
+        let mut model_result = false;
         {
             let sessions = core.sessions.lock().unwrap();
             let clauses = &sessions[&id].clauses;
             if let [one] = clauses.as_slice() {
+                model_result = contextual && one.candidates.first()
+                    .is_some_and(|c| c.label == CandidateKind::AiBest);
                 choices = one
                     .candidates
                     .iter()
@@ -323,9 +365,20 @@ fn public_replay() {
                     .collect();
             }
         }
-        rows.push(
-            json!({"live":live,"space":space,"choices":choices,"key_us":times,"empty":empty_updates,"space_us":elapsed}),
-        );
+        if contextual {
+            while core.interactive_count.load(Ordering::Relaxed) > 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        rows.push(json!({
+            "model_result": model_result,
+            "live": live,
+            "space": space,
+            "choices": choices,
+            "key_us": times,
+            "empty": empty_updates,
+            "space_us": elapsed,
+        }));
         core.handle(EngineRequest::Reset { session_id: id });
     }
     fs::write(path("MW_BENCH_RESULTS"), serde_json::to_vec(&rows).unwrap()).unwrap();

@@ -319,12 +319,10 @@ impl EngineCore {
                 PendingNetwork::InitialConvert(raw_to_convert, names_only, generation, prefixes, displayed) => {
                     // Some clients include marked text (or just its trailing portion)
                     // in the context before the caret. Never prompt with later pieces.
-                    if !prefixes.is_empty() {
-                        if context.left_context.ends_with(&displayed) {
-                            context.left_context.truncate(context.left_context.len() - displayed.len());
-                        } else if displayed.ends_with(&context.left_context) {
-                            context.left_context.clear();
-                        }
+                    if !displayed.is_empty() && context.left_context.ends_with(&displayed) {
+                        context.left_context.truncate(context.left_context.len() - displayed.len());
+                    } else if !prefixes.is_empty() && displayed.ends_with(&context.left_context) {
+                        context.left_context.clear();
                     }
                     let clauses = self.convert_composition(
                         &context,

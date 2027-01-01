@@ -194,9 +194,11 @@ final class AiImeInputController: IMKInputController {
         }
         if vk == 0x20 {
             let sel = textClient.selectedRange()
-            if sel.location != NSNotFound && sel.location > 0 {
-                let len = min(sel.location, 60)
-                let range = NSRange(location: sel.location - len, length: len)
+            let mark = textClient.markedRange()
+            let end = mark.location == NSNotFound ? sel.location : mark.location
+            if end != NSNotFound && end > 0 {
+                let len = min(end, 60)
+                let range = NSRange(location: end - len, length: len)
                 if let attr = textClient.attributedSubstring(from: range) {
                     leftContext = attr.string
                 }

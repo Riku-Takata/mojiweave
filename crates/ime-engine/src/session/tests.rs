@@ -2228,3 +2228,108 @@ fn space_offers_a_repair_after_the_original_preview() {
     let candidates = &sessions[&1].clauses[0].candidates;
     assert!(candidates.iter().skip(1).any(|c| c.text == "新聞社"));
 }
+
+#[test]
+fn ordinary_conversion_excludes_the_current_mark_from_context() {
+    let (_dir, core, server) = offline_core();
+    send_str(&core, 1, "kana");
+    let marked = core.sessions.lock().unwrap()[&1].last_displayed.clone();
+    let reply = reply_once(server, "仮名");
+    let response = core.handle(EngineRequest::KeyDown {
+        session_id: 1,
+        vkey: VK_SPACE,
+        ch: None,
+        shift: false,
+        ctrl: false,
+        alt: false,
+        context: ContextSnapshot {
+            left_context: format!("前文。{marked}"),
+            ..Default::default()
+        },
+    });
+    assert_eq!(display(response), "仮名");
+    assert_eq!(core.sessions.lock().unwrap()[&1].left_context, "前文。");
+    reply.join().unwrap();
+}
+
+#[test]
+fn contextual_conversion_selects_a_homophone_and_keeps_alternatives() {
+    let (_dir, mut core, server) = offline_core();
+    core.live_convert_enabled = true;
+    core.lexicon = Arc::new(Lexicon::from_data("しこう\tword\t思考\t試行\n".into()));
+    let reply = reply_once(server, "試行");
+    let context = ContextSnapshot {
+        left_context: "実験を繰り返す。".into(),
+        local_context: "ローカル限定".into(),
+        ..Default::default()
+    };
+    let clauses = core.build_initial_clauses(&context, "shikou.", false, None);
+    let request = reply.join().unwrap();
+    assert!(request.contains("思考") && request.contains("試行"));
+    assert!(request.contains("実験を繰り返す。"));
+    assert!(!request.contains("ローカル限定"));
+    assert_eq!(clauses[0].current_text(), "試行。");
+    assert!(clauses[0].candidates.iter().any(|c| c.text == "思考。"));
+}
+
+#[test]
+fn contextual_conversion_rejects_echoed_context() {
+    let (_dir, mut core, server) = offline_core();
+    core.live_convert_enabled = true;
+    core.lexicon = Arc::new(Lexicon::from_data("しこう\tword\t思考\t試行\n".into()));
+    let reply = reply_once(server, "実験");
+    let context = ContextSnapshot {
+        left_context: "実験を繰り返す。".into(),
+        ..Default::default()
+    };
+    let clauses = core.build_initial_clauses(&context, "shikou", false, None);
+    reply.join().unwrap();
+    assert_eq!(clauses[0].current_text(), "思考");
+}
+
+#[test]
+fn contextual_conversion_scores_the_zenz_proposal_with_dictionary_candidates() {
+    let (_dir, mut core, server) = mock_core(true);
+    core.lexicon = Arc::new(Lexicon::from_data("しこう\tword\t思考\n".into()));
+    let worker = std::thread::spawn(move || {
+        let request = server
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.url(), "/zenz");
+        request
+            .respond(tiny_http::Response::from_string(
+                r#"{"choices":[{"text":"試行"}]}"#,
+            ))
+            .unwrap();
+        let mut request = server
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.url(), "/api/chat");
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        request
+            .respond(tiny_http::Response::from_string(
+                r#"{"message":{"content":"試行"}}"#,
+            ))
+            .unwrap();
+        body
+    });
+    let context = ContextSnapshot {
+        left_context: "繰り返し実験する。".into(),
+        ..Default::default()
+    };
+    let clauses = core.build_initial_clauses(&context, "shikou", false, None);
+    let prompt = worker.join().unwrap();
+    assert!(prompt.contains("試行") && prompt.contains("思考"));
+    assert_eq!(clauses[0].current_text(), "試行");
+    assert_eq!(
+        clauses[0]
+            .candidates
+            .iter()
+            .filter(|c| c.text == "試行")
+            .count(),
+        1
+    );
+}
