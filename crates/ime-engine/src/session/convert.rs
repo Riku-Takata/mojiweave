@@ -19,20 +19,51 @@ use super::EngineCore;
 thread_local! {
     pub(super) static CONTEXT_TIMING: std::cell::Cell<Option<(u128, u128, bool)>> =
         const { std::cell::Cell::new(None) };
+    pub(super) static BEFORE_NAME_REPAIR: std::cell::Cell<Option<String>> =
+        const { std::cell::Cell::new(None) };
     pub(super) static BEFORE_RANKING: std::cell::Cell<Option<String>> =
         const { std::cell::Cell::new(None) };
 }
 
 impl EngineCore {
+    // Resolve competing confirmed spellings locally, without changing the stored counts.
+    pub(super) fn ranked_learned(
+        &self,
+        raw: &str,
+        reading: &str,
+        context: &ContextSnapshot,
+        private: &crate::snippets::PrivateValues,
+    ) -> Vec<String> {
+        let mut learned = self.profiler.lookup_exact(raw, private);
+        if learned.len() > 1 && !context.local_context.is_empty() {
+            let left = &context.local_context;
+            let start = left.char_indices().rev().nth(59).map_or(0, |(i, _)| i);
+            let best = learned.iter().enumerate()
+                .filter(|(_, text)| self.lexicon.matches_name(reading, text))
+                .filter_map(|(i, text)| left[start..].rfind(text)
+                    .map(|pos| (pos + text.len(), text.len(), i)))
+                .max();
+            if let Some((_, _, i)) = best {
+                learned[..=i].rotate_right(1);
+            }
+        }
+        learned
+    }
+
     /// Preserve unrelated clauses even when the model splits a name across rows.
-    fn restore_names_in_clauses(&self, raw: &str, segments: &mut Vec<String>) {
+    fn restore_names_in_clauses(
+        &self,
+        raw: &str,
+        segments: &mut Vec<String>,
+        context: &ContextSnapshot,
+    ) {
         let private = self.snippets.private_values();
         if private.contains_in(raw) {
             return;
         }
         for key in self.profiler.embedded_readings(raw, &private) {
             let reading = romaji_to_hiragana(&key);
-            let Some(preferred) = self.profiler.lookup_exact(&key, &private).into_iter().next()
+            let Some(preferred) = self.ranked_learned(&key, &reading, context, &private).into_iter().next()
             else {
                 continue;
             };
@@ -83,28 +114,100 @@ impl EngineCore {
                 let Some((start, length)) = found else {
                     break;
                 };
-                let mut offset = 0;
-                for segment in segments.iter_mut() {
-                    let end = offset + segment.len();
-                    if end > start && offset < start + length {
-                        let from = start.saturating_sub(offset);
-                        let to = (start + length).min(end) - offset;
-                        let replacement = if offset <= start { &preferred } else { "" };
-                        segment.replace_range(from..to, replacement);
-                    }
-                    offset = end;
-                }
-                segments.retain(|segment| !segment.is_empty());
+                Self::replace_name(segments, start, length, &preferred);
             }
         }
     }
 
+    fn replace_name(segments: &mut Vec<String>, start: usize, length: usize, preferred: &str) {
+        let mut offset = 0;
+        for segment in segments.iter_mut() {
+            let end = offset + segment.len();
+            if end > start && offset < start + length {
+                let from = start.saturating_sub(offset);
+                let to = (start + length).min(end) - offset;
+                let replacement = if offset <= start { preferred } else { "" };
+                segment.replace_range(from..to, replacement);
+            }
+            offset = end;
+        }
+        segments.retain(|segment| !segment.is_empty());
+    }
+
+    // Only repair a unique full name when both sides agree on the following
+    // particle. Keep the original segmentation of the rest of the sentence.
+    pub(super) fn name_prefix_repair<'a>(
+        &'a self, reading: &str, joined: &str,
+    ) -> Option<(usize, &'a str)> {
+        if joined.is_empty() || reading.is_ascii() {
+            return None;
+        }
+        // A literal kana surname followed by an honorific is stronger
+        // evidence than a homophone in an ordinary sentence.
+        for (i, _) in reading.char_indices().take(11).skip(2) {
+            let (family, tail) = reading.split_at(i);
+            if ["さん", "さま", "くん", "ちゃん"].iter()
+                .any(|title| tail.starts_with(title) && joined.strip_prefix(family).is_some_and(|rest| rest.starts_with(title)))
+            {
+                let names = self.lexicon.lookup(family, "surname");
+                return names.first().map(|name| (i, *name));
+            }
+        }
+        for (i, particle) in reading.char_indices().take(17).skip(4) {
+            if !matches!(particle, 'は' | 'が' | 'の' | 'を' | 'に' | 'と' | 'も') {
+                continue;
+            }
+            let names = self.lexicon.lookup(&reading[..i], "person");
+            let [name] = names.as_slice() else { continue };
+            if name.chars().count() < 3 || joined.starts_with(name) {
+                return None;
+            }
+            let tail = &reading[i + particle.len_utf8()..];
+            let mut boundaries = joined.char_indices().take(13)
+                .filter(|(pos, c)| {
+                    if *c != particle || *pos == 0 {
+                        return false;
+                    }
+                    let after = &joined[*pos + c.len_utf8()..];
+                    if after.is_empty() {
+                        return false;
+                    }
+                    if after.starts_with(|ch| ('ぁ'..='ゖ').contains(&ch)) {
+                        return tail.starts_with(after.chars().next().unwrap());
+                    }
+                    tail.char_indices().skip(2).take(7).any(|(stop, _)| {
+                        self.lexicon.lookup(&tail[..stop], "word").iter()
+                            .any(|word| after.starts_with(word))
+                    })
+                });
+            let (end, _) = boundaries.next()?;
+            if boundaries.next().is_some() {
+                return None;
+            }
+            let prefix = &joined[..end];
+            if prefix.chars().count() >= 2
+                && prefix.chars().count() <= reading[..i].chars().count()
+                && prefix.chars().all(|c| matches!(c, '一'..='龯' | 'ぁ'..='ゖ' | '々')) {
+                return Some((end, name));
+            }
+            return None;
+        }
+        None
+    }
+
+    #[cfg(test)]
     pub(super) fn restore_names(&self, raw: &str, text: &str) -> String {
+        self.restore_names_with_context(raw, text, &ContextSnapshot::default())
+    }
+
+    pub(super) fn restore_names_with_context(
+        &self, raw: &str, text: &str, context: &ContextSnapshot,
+    ) -> String {
         if raw.len() < 5 || text.is_ascii() {
             return text.to_owned();
         }
         let mut segments = vec![text.to_owned()];
-        self.restore_names_in_clauses(raw, &mut segments);
+        self.restore_names_in_clauses(raw, &mut segments, context);
         segments.concat()
     }
 
@@ -386,7 +489,7 @@ impl EngineCore {
         if names_only {
             return self.name_clauses(&hira);
         }
-        let exact_learned = self.profiler.lookup_exact(raw, &private);
+        let exact_learned = self.ranked_learned(raw, &hira, context, &private);
         let learned = exact_learned
             .is_empty()
             .then(|| self.profiler.live_preview(raw, &private))
@@ -621,7 +724,7 @@ impl EngineCore {
         }
         let zenz_res = zenz_res.filter(|(text, _)| complete(text));
         let extra_candidates = extra_candidates.into_iter().filter(|text| complete(text));
-        self.restore_names_in_clauses(raw, &mut segments);
+        self.restore_names_in_clauses(raw, &mut segments, context);
         if literal != hira {
             for segment in &mut segments {
                 *segment = correction.apply(segment);
@@ -656,15 +759,10 @@ impl EngineCore {
         // Only a complete person match or a previously selected full name
         // should override sentence segmentation. Keep the joined model output.
         let people = self.lexicon.lookup(&hira, "person");
-        let split = self.lexicon.split_name(&hira);
-        let learned_name = split.as_ref().is_some_and(|(surnames, given)| {
-            exact_learned.iter().any(|text| {
-                surnames.iter().any(|s| {
-                    text.strip_prefix(s)
-                        .is_some_and(|rest| given.contains(&rest))
-                })
-            })
-        });
+        let mut splits = self.lexicon.name_splits(&hira);
+        let split = splits.next();
+        let learned_name = exact_learned.iter()
+            .any(|text| self.lexicon.matches_name(&hira, text));
         if segments.len() > 1 && people.is_empty() && !learned_name {
             return segments
                 .into_iter()
@@ -686,7 +784,7 @@ impl EngineCore {
         };
         let has_learned_spelling = !exact_learned.is_empty() || learned.is_some();
         for text in exact_learned {
-            let text = self.restore_names(raw, &text);
+            let text = self.restore_names_with_context(raw, &text, context);
             let text = if literal != hira {
                 correction.apply(&text)
             } else {
@@ -704,7 +802,7 @@ impl EngineCore {
         }
         clause.push_unique(segments.concat(), CandidateKind::AiBest);
         for alt in extra_candidates {
-            clause.push_unique(self.restore_names(raw, &alt), CandidateKind::Kanji);
+            clause.push_unique(self.restore_names_with_context(raw, &alt, context), CandidateKind::Kanji);
         }
         if let Some((text, _)) = zenz_res {
             let text = if literal != hira {
@@ -712,7 +810,7 @@ impl EngineCore {
             } else {
                 text
             };
-            clause.push_unique(self.restore_names(raw, &text), CandidateKind::Kanji);
+            clause.push_unique(self.restore_names_with_context(raw, &text, context), CandidateKind::Kanji);
         }
         if contextual {
             if let Some(best) = clause.candidates.first() {
@@ -805,6 +903,10 @@ impl EngineCore {
         if let Some((surnames, given)) = split {
             for name in &given {
                 clause.push_unique(format!("{}{name}", surnames[0]), CandidateKind::Kanji);
+            }
+            // One representative per competing boundary, before the wider surname list.
+            for (families, names) in splits.take(3) {
+                clause.push_unique(format!("{}{}", families[0], names[0]), CandidateKind::Kanji);
             }
             // Keep the existing order and add a bounded set of alternate surnames.
             for surname in surnames.iter().skip(1).take(3) {

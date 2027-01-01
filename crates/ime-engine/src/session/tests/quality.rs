@@ -348,6 +348,7 @@ fn public_replay() {
             core.interactive_count.store(0, Ordering::Relaxed);
         }
         super::super::convert::CONTEXT_TIMING.set(None);
+        super::super::convert::BEFORE_NAME_REPAIR.set(None);
         super::super::convert::BEFORE_RANKING.set(None);
         let space = match key(VK_SPACE, None) {
             EngineResponse::UpdateComposition { display_text, .. } => display_text,
@@ -381,6 +382,7 @@ fn public_replay() {
             "model_result": model_result,
             "clause_count": clause_count,
             "context_timing": super::super::convert::CONTEXT_TIMING.take(),
+            "before_name_repair": super::super::convert::BEFORE_NAME_REPAIR.take(),
             "before_ranking": super::super::convert::BEFORE_RANKING.take(),
             "live": live,
             "space": space,

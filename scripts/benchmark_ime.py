@@ -17,6 +17,17 @@ MIX = tuple("c3_" + name + "run" for name in
             ("mixA", "mixB", "mixC", "mixslip", "postsmix", "postsmixslip"))
 
 
+# Public jaC references only. Labels are excluded from the engine input.
+PEOPLE = {
+    2: "山本", 4: "鈴木", 6: "高橋", 8: "佐藤", 10: "渡辺", 12: "吉田",
+    14: "伊藤", 15: "小林 中村", 18: "松本", 20: "斎藤", 23: "木村", 25: "石川",
+    26: "宮崎駿", 27: "夏目漱石", 28: "芥川龍之介", 29: "村上春樹", 31: "松尾芭蕉",
+    33: "山田", 45: "中島 藤田", 50: "橋本", 170: "萩原", 175: "近藤",
+    183: "宮本", 190: "西村 北川", 239: "夏目", 241: "与謝野晶子", 244: "柏木",
+    247: "北原", 280: "杉山", 284: "遠藤", 286: "柳田", 287: "丸山", 294: "岡本",
+}
+
+
 def cases(folder, groups):
     for group in groups:
         contexts = {}
@@ -59,11 +70,12 @@ def main():
     parser.add_argument("--models", action="store_true", help="send public input to local Ollama and Zenz")
     parser.add_argument("--context-model", help="Ollama model for the 200 context cases, Space only")
     parser.add_argument("--context-config", type=Path,
-                        help="use configured Tailscale LLM and Zenz for the 200 public context cases")
+                        help="use configured Tailscale LLM and Zenz for public context or person-name cases")
     parser.add_argument("--live-replay", action="store_true",
                         help="enable speculative conversion and 90ms key intervals for context cases")
     parser.add_argument("--verify-commit", action="store_true",
                         help="check Enter commits after all cases have been converted")
+    parser.add_argument("--people", action="store_true", help="evaluate person names in public jaC cases")
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
@@ -78,7 +90,15 @@ def main():
     if contextual:
         groups = ("c3_jactx",)
     inputs = list(cases(args.repository / "sets", groups))
-    if contextual and len(inputs) != 200:
+    if args.people:
+        if not args.context_config:
+            parser.error("--people requires --context-config")
+        inputs = [case for case in cases(args.repository / "sets", ("c3_jaC",))
+                  if int(case[1][2:]) in PEOPLE]
+        if len(inputs) != len(PEOPLE) or any(
+                name not in case[-1][0] for case in inputs for name in PEOPLE[int(case[1][2:])].split()):
+            parser.error("person labels do not match the corpus revision")
+    if contextual and not args.people and len(inputs) != 200:
         parser.error("expected 200 context cases; check the corpus revision")
     if not contextual and not args.mixed and len(inputs) != 2298:
         parser.error("expected 2298 Japanese cases; check the corpus revision")
@@ -119,7 +139,7 @@ def main():
     if args.verify_commit:
         report["commit_exact"] = sum(row["commit"] in case[-1] for case, row in zip(inputs, rows))
         report["commit_mismatches"] = sum(row["commit"] != row["space"] for row in rows)
-    if contextual:
+    if contextual and not args.people:
         timings = [row["context_timing"] for row in rows if row["context_timing"]]
         report["context_attempts"] = len(timings)
         report["context_answers"] = sum(t[2] for t in timings)
@@ -136,12 +156,31 @@ def main():
                                           for before, after, forms in ranked)
         report["multi_clause"] = sum(row["clause_count"] > 1 for row in rows)
         report["unchanged_at_space"] = sum(row["live"] == row["space"] for row in rows)
+    if contextual:
         report["model"] = model
         report["zenz"] = bool(args.context_config)
         report["transport"] = "tailscale" if args.context_config else "loopback"
+    if contextual and not args.people:
         report["model_results"] = sum(row["model_result"] for row in rows)
         report["model_exact"] = sum(row["model_result"] and row["space"] in case[-1]
                                     for case, row in zip(inputs, rows))
+    if args.people:
+        report["multi_clause"] = sum(row["clause_count"] > 1 for row in rows)
+        names = [(case[1], name, row) for case, row in zip(inputs, rows)
+                 for name in PEOPLE[int(case[1][2:])].split()]
+        report["people"] = {
+            "total": len(names),
+            "first": sum(name in row["space"] for _, name, row in names),
+            "missed_sentences": {number: row["space"] for number, name, row in names
+                                 if name not in row["space"]},
+            "repairs": {case[1]: [row["before_name_repair"], row["space"]]
+                        for case, row in zip(inputs, rows) if row["before_name_repair"]
+                        and row["before_name_repair"] != row["space"]},
+            "first_misses": [number for number, name, row in names if name not in row["space"]],
+            "single_clause_total": sum(row["clause_count"] == 1 for _, _, row in names),
+            "single_clause_top5": sum(row["clause_count"] == 1 and any(
+                name in text for text in row["choices"][:5]) for _, name, row in names),
+        }
     print(json.dumps(report, ensure_ascii=False))
     if args.output:
         args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")

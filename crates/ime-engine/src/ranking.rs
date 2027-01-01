@@ -36,7 +36,7 @@ impl Lexicon {
             }
         }
         // Look up the two halves independently instead of expanding every name pair.
-        if let Some((families, given)) = self.split_name(reading) {
+        for (families, given) in self.name_splits(reading) {
             for family in families {
                 for (pos, _) in left.match_indices(family) {
                     let rest = &left[pos + family.len()..];
