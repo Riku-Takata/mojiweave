@@ -36,6 +36,7 @@ impl EngineCore {
         &self,
         raw: &str,
         reading: &str,
+        context: &ContextSnapshot,
         private: &crate::snippets::PrivateValues,
     ) -> Option<String> {
         if !raw.bytes().all(|b| b.is_ascii_lowercase()) || private.contains_in(raw) {
@@ -54,6 +55,11 @@ impl EngineCore {
                 return Some(top);
             }
         }
+        if self.live_convert_enabled {
+            if let Some(word) = self.lexicon.recent_spelling(reading, context) {
+                return Some(word);
+            }
+        }
         local
     }
 
@@ -65,7 +71,7 @@ impl EngineCore {
         }
         let hira = romaji_to_hiragana(raw);
         if !self.snippets.lookup(raw, &hira).is_empty()
-            || self.preferred_preview(raw, &hira, &self.snippets.private_values()).is_some()
+            || self.preferred_preview(raw, &hira, context, &self.snippets.private_values()).is_some()
         {
             return;
         }
@@ -244,7 +250,7 @@ impl EngineCore {
         if preview == raw {
             return preview;
         }
-        if let Some(word) = self.preferred_preview(raw, &literal, &private) {
+        if let Some(word) = self.preferred_preview(raw, &correction.kana, context, &private) {
             return word;
         }
         if self.live_convert_enabled {
@@ -281,6 +287,9 @@ impl EngineCore {
             }
         }
         if self.live_convert_enabled && raw.bytes().all(|b| b.is_ascii_lowercase()) {
+            if let Some(phrase) = self.lexicon.phrase_preview(&preview) {
+                return phrase;
+            }
             if let Some(partial) = self.lexicon.partial_preview(&preview) {
                 return self.restore_names(raw, &partial);
             }

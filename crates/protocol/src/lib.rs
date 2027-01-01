@@ -21,6 +21,9 @@ pub struct CaretRect {
 pub struct ContextSnapshot {
     /// Text immediately before the caret (e.g. up to 100 chars).
     pub left_context: String,
+    /// Local IPC only. Exclude from prompts, storage, sync and recovery.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub local_context: String,
     /// Optional active application hint (e.g. "Code.exe", "chrome.exe") for domain-aware conversion.
     pub app_name: Option<String>,
     /// Optional foreground window title (e.g. "sar_analysis.py - Visual Studio Code").

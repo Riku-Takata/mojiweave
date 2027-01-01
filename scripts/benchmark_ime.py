@@ -1,0 +1,89 @@
+"""Capitata cycle 3 replay. Offline by default. Always uses a temporary profile."""
+import argparse
+from collections import defaultdict
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+JA = ("c3_jaA", "c3_jaB", "c3_jaC", "c3_postsja", "c3_jactx",
+      "c3_jaslip", "c3_postsjaslip", "ajimee", "mozc")
+MIX = tuple("c3_" + name + "run" for name in
+            ("mixA", "mixB", "mixC", "mixslip", "postsmix", "postsmixslip"))
+
+
+def cases(folder, groups):
+    for group in groups:
+        contexts = {}
+        if group in ("c3_jactx", "ajimee"):
+            contexts = dict(line.split("\t", 1) for line in
+                            (folder / (group + ".context.tsv")).read_text(encoding="utf8").splitlines())
+        seen = set()
+        for line in (folder / (group + ".tsv")).read_text(encoding="utf8").splitlines():
+            _, number, keys, *forms = line.split("\t")
+            left = contexts[number] if contexts else ""
+            if not keys or not keys.isascii() or not keys.isprintable() or not forms or "\t" in left:
+                raise ValueError(f"invalid case {group}/{number}")
+            identity = (keys, left, tuple(forms))
+            if identity not in seen:
+                yield group, number, keys, left, forms
+                seen.add(identity)
+
+
+def percentiles(values):
+    values = sorted(values)
+    return [values[math.ceil(len(values)*p/100)-1] for p in (50, 95, 99)]
+
+
+def summarize(inputs, results):
+    if len(inputs) != len(results):
+        raise ValueError("incomplete replay")
+    by_group = defaultdict(list)
+    for (group, _, _, _, forms), row in zip(inputs, results):
+        scores = (row["live"] in forms, row["space"] in forms,
+                  any(text in forms for text in row["choices"][:5]))
+        by_group[group].append(scores)
+        by_group["total"].append(scores)
+    return {group: [len(rows), *map(sum, zip(*rows))] for group, rows in by_group.items()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repository", type=Path)
+    parser.add_argument("--data", type=Path, default=ROOT / "data")
+    parser.add_argument("--models", action="store_true", help="send public input to local Ollama and Zenz")
+    parser.add_argument("--mixed", action="store_true")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    inputs = list(cases(args.repository / "sets", MIX if args.mixed else JA))
+    if not args.mixed and len(inputs) != 2298:
+        parser.error("expected 2298 Japanese cases; check the corpus revision")
+    if args.mixed and len(inputs) != 1137:
+        parser.error("expected 1137 unspaced mixed cases; check the corpus revision")
+    mode = "loopback" if args.models else "offline"
+    hashes = {name: hashlib.sha256((args.data / name).read_bytes()).hexdigest()
+              for name in ("preview.tsv", "lexicon.tsv")}
+    with tempfile.TemporaryDirectory() as tmp:
+        keys, output = Path(tmp) / "keys", Path(tmp) / "output"
+        keys.write_text("".join(f"{raw}\t{left}\n" for _, _, raw, left, _ in inputs), encoding="utf8")
+        subprocess.run(["cargo", "test", "--locked", "--release", "-p", "ime-engine",
+                        "session::tests::quality::public_replay", "--", "--ignored", "--exact"],
+                       cwd=ROOT, check=True, env=dict(os.environ, MW_BENCH_MODE=mode, MW_BENCH_KEYS=str(keys),
+                       MW_BENCH_DATA=str(args.data.resolve()), MW_BENCH_RESULTS=str(output)))
+        rows = json.loads(output.read_text(encoding="utf8"))
+    report = {"mode": mode, "empty_updates": sum(row["empty"] for row in rows),
+              "columns": ["n", "live_exact", "space_exact", "top5_exact"],
+              "counts": summarize(inputs, rows), "sha256": hashes,
+              "key_us_p50_p95_p99": percentiles(t for r in rows for t in r["key_us"]),
+              "space_us_p50_p95_p99": percentiles(r["space_us"] for r in rows)}
+    print(json.dumps(report, ensure_ascii=False))
+    if args.output:
+        args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
+
+
+if __name__ == "__main__":
+    main()

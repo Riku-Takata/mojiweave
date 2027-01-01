@@ -157,7 +157,8 @@ impl EngineCore {
             self.storage.clone(),
             self.sync.clone(),
         );
-        let (context, raw, committed) = (context.clone(), raw.to_owned(), committed.to_owned());
+        let (mut context, raw, committed) = (context.clone(), raw.to_owned(), committed.to_owned());
+        context.local_context.clear();
         let rejected = initial_ai_proposal.map(str::to_owned);
         self.persistence.submit(move || {
             if changed {
@@ -283,7 +284,8 @@ impl EngineCore {
             return EngineResponse::PassThrough;
         }
 
-        if !context.left_context.is_empty()
+        if !context.local_context.is_empty()
+            || !context.left_context.is_empty()
             || context.window_title.is_some()
             || context.app_name.is_some()
         {

@@ -512,6 +512,11 @@ impl EngineCore {
             };
             clause.push_unique_learned(text, CandidateKind::AiBest);
         }
+        if body.bytes().all(|b| b.is_ascii_lowercase()) {
+            if let Some(word) = self.lexicon.recent_spelling(reading, context) {
+                clause.push_unique(restore_punctuation(&word, suffix), CandidateKind::Kanji);
+            }
+        }
         for person in people {
             clause.push_unique(person.into(), CandidateKind::Kanji);
         }
@@ -528,7 +533,7 @@ impl EngineCore {
             clause.push_unique(self.restore_names(raw, &text), CandidateKind::Kanji);
         }
         if self.live_convert_enabled && body.bytes().all(|b| b.is_ascii_lowercase()) {
-            if let Some(word) = self.lexicon.short_preview(reading) {
+            if let Some(word) = self.lexicon.short_preview(reading).or_else(|| self.lexicon.phrase_preview(reading)) {
                 clause.push_unique(restore_punctuation(&word, suffix), CandidateKind::Kanji);
             }
         }
@@ -539,6 +544,15 @@ impl EngineCore {
             clause.push_unique(restore_punctuation(text, suffix), CandidateKind::Kanji);
         }
         let preview = smart_live_preview(raw);
+        if !preview.is_ascii() && reading.bytes().any(|b| b.is_ascii_alphabetic()) {
+            // Keep the literal preview ahead of speculative repairs when offline.
+            if clause.candidates.is_empty() {
+                clause.push_unique(preview.clone(), CandidateKind::RawAscii);
+            }
+            for word in self.lexicon.spelling_repairs(body, reading) {
+                clause.push_unique(restore_punctuation(&word, suffix), CandidateKind::Kanji);
+            }
+        }
         if clause.candidates.is_empty() && self.live_convert_enabled {
             if let Some((session_id, generation)) = live_session {
                 let live = self.render_live_display(session_id, raw, generation, context);

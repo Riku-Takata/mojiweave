@@ -11,6 +11,7 @@ mod correction;
 mod diagnostics;
 mod emoji;
 mod lexicon;
+mod ranking;
 mod llm;
 mod paths;
 mod pipe_server;

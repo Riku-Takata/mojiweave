@@ -396,6 +396,7 @@ mod tests {
             left_context: "衛星データの".to_string(),
             app_name: Some("Code.exe".to_string()),
             window_title: Some("sar_analysis.py - Visual Studio Code".to_string()),
+            local_context: String::new(),
             caret_rect: None,
         };
 
